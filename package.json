@@ -1,0 +1,35 @@
+{
+  "name": "dsh-croli-next",
+  "version": "0.1.1",
+  "private": true,
+  "type": "module",
+  "description": "Croli 免费模型接入 DeepSeek Harness：provider croli + 积分/签到工具 + 输入框额度 chip",
+  "main": "index.mjs",
+  "icon": "./icon.svg",
+  "exports": {
+    ".": "./index.mjs",
+    "./client": "./client.js"
+  },
+  "files": [
+    "index.mjs",
+    "client.js",
+    "cordis.patch.yml",
+    "icon.svg",
+    "src",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "test": "node --test"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web"
+    }
+  }
+}

@@ -1,0 +1,4 @@
+# 宿主加载插件时把这个包插进 Cordis 树。`id` 与 `name` 都必须是包名。
+- insert:
+    - id: dsh-croli-next
+      name: dsh-croli-next
