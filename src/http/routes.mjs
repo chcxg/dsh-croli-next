@@ -44,8 +44,9 @@ async function readJson(req) {
  * @param {ReturnType<import('../credentials/manager.mjs').createCredentialManager>} deps.credentials
  * @param {ReturnType<import('../dsh/usage.mjs').createUsageService>} deps.usage
  * @param {(level: string, message: string) => void} deps.log
+ * @param {() => Promise<any>} [deps.diag] 宿主 llm 注册表的实时快照（排障用）
  */
-export function registerRoutes({ webServer, credentials, usage, log }) {
+export function registerRoutes({ webServer, credentials, usage, log, diag }) {
   const routes = [
     {
       kind: 'exact',
@@ -100,6 +101,17 @@ export function registerRoutes({ webServer, credentials, usage, log }) {
       path: '/dsh-croli-next/api/invite',
       handler: wrap(async (req, res) => json(res, 200, await usage.invite())),
     },
+    {
+      kind: 'exact',
+      path: '/dsh-croli-next/api/diag',
+      handler: wrap(async (req, res) => {
+        if (typeof diag !== 'function') {
+          json(res, 200, { ok: false, error: 'diag 不可用' })
+          return
+        }
+        json(res, 200, await diag())
+      }),
+    },
   ]
 
   for (const route of routes) {
@@ -118,6 +130,10 @@ export function registerRoutes({ webServer, credentials, usage, log }) {
  */
 function wrap(handler) {
   return (req, res) => {
+    if (!isLoopback(req)) {
+      json(res, 403, { ok: false, error: '仅允许本机访问' })
+      return
+    }
     handler(req, res).catch((error) => {
       try {
         json(res, 500, { ok: false, error: String(error?.message ?? error) })
@@ -126,4 +142,15 @@ function wrap(handler) {
       }
     })
   }
+}
+
+/**
+ * 这些接口会读本机凭据，宿主若被配置成对外监听也必须拒绝外网来源。
+ * 拿不到 remoteAddress（测试 / 反向代理）时保持原有行为。
+ * @param {any} req
+ */
+function isLoopback(req) {
+  const address = req?.socket?.remoteAddress
+  if (!address) return true
+  return address === '::1' || address === '127.0.0.1' || address === '::ffff:127.0.0.1'
 }

@@ -1,7 +1,6 @@
 # dsh-croli-next 设计章程
 
-> 一句话：把 Croli 免费模型池做成一个**独立**的 DeepSeek Harness bundle 插件，从零实现，
-> 不依赖 magpie，也不复用旧的本地实验插件。
+> 一句话：把 Croli 免费模型池做成一个**独立**的 DeepSeek Harness bundle 插件，从零实现、零依赖。
 
 ## 1. 目标
 
@@ -17,7 +16,7 @@ Anthropic Messages 协议 + 网关 Key + 设备签名），并提供：
 
 ## 2. 非目标
 
-- 不依赖 magpie / OpenCode 运行时（magpie-croli 只作为**协议参考**，不是运行时依赖）。
+- 不依赖任何外部网关/运行时，协议按网关实测对齐；插件本身零依赖。
 - 不改 Croli 官方客户端、不替代它的登录界面。
 - 不做多账号池、不做模型路由/负载均衡（DSH 有自己的路由）。
 - 跨平台只承诺 Windows（凭据来自 Windows 凭据管理器）；其它平台留接口、不承诺可用。

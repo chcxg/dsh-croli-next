@@ -1,54 +1,64 @@
 /**
- * 工具冒烟：用 fake ctx 装出真插件，逐个调工具，检查返回值是不是「无损 JSON」。
- * 只调用只读工具（跳过 croli_checkin 这种有副作用的）。
+ * 工具调用探测：给上游 tools，看它是回标准 tool_calls，还是把 DSML 标记当正文吐出来。
  *
- * 用法：node scripts/probe-tools.mjs
+ * 用法：node scripts/probe-tools.mjs [model...]
  */
 
-import { apply } from '../index.mjs'
+import { loadDeviceKey } from '../src/credentials/device-key.mjs'
+import { readOfficialAuth } from '../src/credentials/clerk.mjs'
+import { exchangeGatewayKey } from '../src/credentials/gateway.mjs'
+import { openChatStream } from '../src/upstream/chat.mjs'
 
-function fakeContext() {
-  /** @type {Map<string, any>} */
-  const tools = new Map()
-  return {
-    tools,
-    ctx: {
-      llm: { registerAdapter: () => ({ dispose() {} }) },
-      tools: { register: (definition) => tools.set(definition.name, definition) },
-      webServer: { register: () => {} },
-      logger: () => ({ info() {}, warn() {}, error() {} }),
-      on: () => {},
+const auth = readOfficialAuth()
+const key = await loadDeviceKey()
+const gateway = await exchangeGatewayKey({ accessToken: auth.accessToken })
+const creds = { key: gateway.key, baseUrl: gateway.endpoint, deviceId: key.deviceId, privateKey: key.privateKey }
+
+const TOOLS = [{
+  type: 'function',
+  function: {
+    name: 'get_weather',
+    description: '查询指定城市当前天气',
+    parameters: {
+      type: 'object',
+      properties: { city: { type: 'string', description: '城市名' } },
+      required: ['city'],
     },
-  }
-}
+  },
+}]
 
-/** 深度扫有没有 undefined（JSON 里会凭空消失，宿主判非法）。 */
-function findUndefined(value, path = '$') {
-  if (value === undefined) return [path]
-  if (typeof value === 'number' && !Number.isFinite(value)) return [path]
-  if (Array.isArray(value)) return value.flatMap((item, index) => findUndefined(item, `${path}[${index}]`))
-  if (value && typeof value === 'object') {
-    return Object.entries(value).flatMap(([key, item]) => findUndefined(item, `${path}.${key}`))
-  }
-  return []
-}
+const modelsArg = process.argv.slice(2)
+const models = modelsArg.length ? modelsArg : ['DeepSeek-V4.1-Flash', 'gpt-5.6-luna', 'claude-opus-5.5']
 
-const { ctx, tools } = fakeContext()
-apply(ctx, {})
-
-for (const name of ['croli_status', 'croli_credits', 'croli_models', 'croli_invite']) {
-  const definition = tools.get(name)
-  if (!definition) {
-    console.log(`${name}: 未注册`)
-    continue
-  }
+for (const model of models) {
+  console.log(`\n===== ${model} =====`)
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), 120_000)
   try {
-    const value = await definition.execute({}, {})
-    const bad = findUndefined(value)
-    const rendered = definition.output.render({}, value)
-    console.log(`${name}: ${bad.length === 0 ? 'OK' : `非法字段 ${bad.join(', ')}`}；渲染 ${rendered[0].text.split('\n').length} 行`)
-    if (bad.length === 0) console.log(rendered[0].text.split('\n').slice(0, 4).join('\n'))
+    const events = await openChatStream({
+      model,
+      messages: [{ role: 'user', content: '查一下北京现在天气，只调工具不要解释。' }],
+      tools: TOOLS,
+      ...creds,
+      maxTokens: 300,
+      signal: controller.signal,
+    })
+    const kinds = new Map()
+    let text = ''
+    for await (const event of events) {
+      kinds.set(event.type, (kinds.get(event.type) ?? 0) + 1)
+      if (event.type === 'text') text += event.text
+      if (event.type === 'tool_call_start') console.log('TOOL_START', JSON.stringify(event))
+      if (event.type === 'tool_call_delta') console.log('TOOL_DELTA', JSON.stringify(event).slice(0, 200))
+      if (event.type === 'finish') console.log('FINISH', JSON.stringify(event.reason))
+    }
+    console.log('EVENTS', [...kinds.entries()].map(([k, n]) => `${k}:${n}`).join(' '))
+    console.log('TEXT >>>')
+    console.log(text.slice(0, 1200))
+    console.log('<<< TEXT END')
   } catch (error) {
-    console.log(`${name}: 抛错 ${error?.code ?? ''} ${error?.message ?? error}`)
+    console.log('ERROR', `${error?.code ?? error?.name}: ${String(error?.message ?? error).slice(0, 200)}`)
+  } finally {
+    clearTimeout(timer)
   }
 }

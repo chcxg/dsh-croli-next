@@ -88,25 +88,40 @@ export async function httpStream(options) {
   } = options
 
   const res = await send({ method: 'POST', url, headers, body, timeoutMs: idleMs, signal })
+  // 连接建立后，读写节奏交给下面的空闲计时器；socket 级的固定超时会误杀长思考
+  res.socket?.setTimeout(0)
   let received = 0
   let timer = null
 
+  /** 每收到一片就重新计时：这里量的是「多久没有新数据」，不是总时长。 */
   const guard = () => {
     clearTimeout(timer)
     timer = setTimeout(() => {
       res.destroy(new UpstreamError('stream_idle_timeout', '流式响应长时间没有新数据', { retryable: true }))
-    }, totalMs)
+    }, idleMs)
     timer.unref?.()
   }
   guard()
+  const stop = setTimeout(() => {
+    res.destroy(new UpstreamError('stream_total_timeout', `流式响应超过总时限 ${totalMs}ms`, { retryable: true }))
+  }, totalMs)
+  stop.unref?.()
   res.on('data', (chunk) => {
     received += chunk.length
     if (received > maxBytes) {
       res.destroy(new UpstreamError('response_too_large', `流式响应超过 ${maxBytes} 字节`, { retryable: false }))
+      return
     }
+    guard()
   })
-  res.once('end', () => clearTimeout(timer))
-  res.once('close', () => clearTimeout(timer))
+  res.once('end', () => {
+    clearTimeout(timer)
+    clearTimeout(stop)
+  })
+  res.once('close', () => {
+    clearTimeout(timer)
+    clearTimeout(stop)
+  })
 
   return { status: res.statusCode ?? 0, headers: res.headers, stream: res, abort: () => res.destroy() }
 }

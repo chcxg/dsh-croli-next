@@ -4,7 +4,7 @@ import { mkdtemp, readFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { apply, name, inject } from '../index.mjs'
+import { apply, name, inject, startDailyCheckin } from '../index.mjs'
 
 function fakeContext() {
   /** @type {any[]} */
@@ -48,7 +48,7 @@ test('plugin: 声明与包名一致，注入三个服务', () => {
   assert.deepEqual([...inject].sort(), ['llm', 'tools', 'webServer'])
 })
 
-test('plugin: apply 注册 1 个 adapter、6 个工具、7 条路由', async () => {
+test('plugin: apply 注册 1 个 adapter、6 个工具、8 条路由', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'croli-plugin-'))
   const { ctx, adapters, tools, routes, logs } = fakeContext()
   apply(ctx, { stateFile: join(dir, 'state.json') })
@@ -74,6 +74,7 @@ test('plugin: apply 注册 1 个 adapter、6 个工具、7 条路由', async () 
     [
       '/dsh-croli-next/api/checkin',
       '/dsh-croli-next/api/credits',
+      '/dsh-croli-next/api/diag',
       '/dsh-croli-next/api/invite',
       '/dsh-croli-next/api/login',
       '/dsh-croli-next/api/logout',
@@ -99,6 +100,27 @@ test('plugin: 宿主重复注册时降级为日志而不是抛错', async () => 
   assert.doesNotThrow(() => apply(ctx, { stateFile: join(dir, 'state.json') }))
   assert.ok(logs.some((line) => line.startsWith('error:')), '应当记录 provider 注册失败')
   assert.ok(logs.some((line) => line.includes('注册工具')), '应当记录工具注册失败')
+})
+
+test('plugin: 定时补签周期性触发，stop 后不再调用；关掉时一次都不调', async () => {
+  let calls = 0
+  const usage = {
+    afterChatCompleted: () => {
+      calls += 1
+    },
+  }
+  const stop = startDailyCheckin(usage, { enabled: true, intervalMs: 15, log: () => {} })
+  await new Promise((resolve) => setTimeout(resolve, 90))
+  const seen = calls
+  assert.ok(seen >= 2, `期望至少触发 2 次，实际 ${seen}`)
+  stop()
+  await new Promise((resolve) => setTimeout(resolve, 60))
+  assert.equal(calls, seen, 'stop 之后不应再触发')
+
+  const disabled = startDailyCheckin(usage, { enabled: false, intervalMs: 15, log: () => {} })
+  disabled()
+  await new Promise((resolve) => setTimeout(resolve, 40))
+  assert.equal(calls, seen, '关闭时不应触发')
 })
 
 test('manifest: 包声明能满足宿主加载约定', async () => {

@@ -91,11 +91,17 @@ export function createCredentialManager({
       )
     }
 
-    const expiresAt = session.expiresAt > 0 ? session.expiresAt : expiresAtOf({ access_token: session.accessToken })
-    const stale = !expiresAt || expiresAt - now() <= refreshLeadMs
-    if (!force && !stale) return session
+    /** @param {any} input */
+    const isStale = (input) => {
+      const at = input.expiresAt > 0 ? input.expiresAt : expiresAtOf({ access_token: input.accessToken })
+      return !at || at - now() <= refreshLeadMs
+    }
+
+    if (!force && !isStale(session)) return session
 
     if (!session.refreshToken) {
+      const at = session.expiresAt > 0 ? session.expiresAt : expiresAtOf({ access_token: session.accessToken })
+      if (at - now() > 60_000) return session
       throw new CredentialError(
         'session_expired',
         'Croli 登录态已过期且没有 refresh_token 可续期，请重新打开官方客户端登录后再导入。',
@@ -105,6 +111,7 @@ export function createCredentialManager({
 
     log('info', force ? '强制续期 Croli 登录态' : 'Croli 登录态临近过期，开始续期')
     const refreshed = await refreshClerkSession({ refreshToken: session.refreshToken })
+
     const next = {
       accessToken: refreshed.accessToken,
       refreshToken: refreshed.refreshToken,

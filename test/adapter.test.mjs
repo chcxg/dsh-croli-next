@@ -153,9 +153,15 @@ test('adapter: 工具调用分片 → 一个 tool-call 块 + tool-calls 收尾',
     })
 
     const deltas = chunks.filter((c) => c.type === 'tool-call-delta')
+    for (const delta of deltas) {
+      // 宿主 createStreamValidator 的硬性要求：缺 argumentsDelta 直接 TypeError
+      assert.equal(typeof delta.argumentsDelta, 'string')
+      assert.equal(typeof delta.id, 'string')
+      if (Object.hasOwn(delta, 'name')) assert.equal(typeof delta.name, 'string')
+    }
     assert.equal(deltas[0].id, 'call_1')
     assert.equal(deltas[0].name, 'get_weather')
-    assert.equal(deltas.map((c) => c.argumentsDelta ?? '').join(''), '{"city":"北京"}')
+    assert.equal(deltas.map((c) => c.argumentsDelta).join(''), '{"city":"北京"}')
 
     const end = chunks.find((c) => c.type === 'block-end')
     assert.equal(end.block.type, 'tool-call')
@@ -166,6 +172,119 @@ test('adapter: 工具调用分片 → 一个 tool-call 块 + tool-calls 收尾',
     assert.deepEqual(chunks.at(-1).reason, { kind: 'tool-calls' })
     assert.equal(server.capture.body.tools.length, 1)
     assert.deepEqual(server.capture.body.tool_choice, 'auto')
+  } finally {
+    await server.close()
+  }
+})
+
+test('adapter: 思考档位含「默认」且只对非 claude 系透传 reasoning_effort', async () => {
+  const richCatalog = {
+    async list() {
+      return [
+        { id: 'grok-4.5', name: 'Grok 4.5', description: '', contextWindow: 128000, maxTokens: 8192 },
+        { id: 'claude-opus-5.5', name: 'Claude Opus 5.5', description: '', contextWindow: 128000, maxTokens: 8192 },
+      ]
+    },
+  }
+
+  const adapter = createCroliAdapter({ credentials: credentialsFor('http://127.0.0.1:9'), catalog: richCatalog })
+  const resolved = await adapter.resolveModel('croli-next', 'grok-4.5')
+  assert.deepEqual(
+    resolved.reasoning.efforts.map((effort) => effort.id),
+    ['default', 'low', 'medium', 'high'],
+  )
+  for (const effort of resolved.reasoning.efforts) {
+    assert.equal(typeof effort.name, 'string')
+    assert.ok(effort.name.length > 0, '档位必须有展示名')
+  }
+  // 默认档由我们显式提供，用户永远能退回「不传参数」
+  assert.equal(resolved.reasoning.defaultEffort, 'default')
+
+  const frames = [{ choices: [{ index: 0, delta: { content: 'ok' }, finish_reason: 'stop' }] }]
+
+  // 默认档 = 不往上塞参数
+  const plainServer = await startSseServer({ frames })
+  try {
+    const plainAdapter = createCroliAdapter({ credentials: credentialsFor(plainServer.capture.url), catalog: richCatalog })
+    await collect(plainAdapter, { model: 'grok-4.5', reasoningEffort: 'default' })
+    assert.equal(Object.hasOwn(plainServer.capture.body, 'reasoning_effort'), false)
+  } finally {
+    await plainServer.close()
+  }
+
+  // 非 claude 系：OpenAI 规范的推理模型吃这个参数
+  const gptServer = await startSseServer({ frames })
+  try {
+    const gptAdapter = createCroliAdapter({ credentials: credentialsFor(gptServer.capture.url), catalog: richCatalog })
+    await collect(gptAdapter, { model: 'grok-4.5', reasoningEffort: 'high' })
+    assert.equal(gptServer.capture.body.reasoning_effort, 'high')
+  } finally {
+    await gptServer.close()
+  }
+
+  // claude 系：实测网关会把它当「关思考」开关，因此不透传
+  const claudeServer = await startSseServer({ frames })
+  try {
+    const claudeAdapter = createCroliAdapter({
+      credentials: credentialsFor(claudeServer.capture.url),
+      catalog: richCatalog,
+    })
+    await collect(claudeAdapter, { model: 'claude-opus-5.5', reasoningEffort: 'high' })
+    assert.equal(Object.hasOwn(claudeServer.capture.body, 'reasoning_effort'), false)
+  } finally {
+    await claudeServer.close()
+  }
+})
+
+test('adapter: 只吐了工具调用标记、没有 tool_calls → error finish（TOOL_CALL_LOST）', async () => {
+  const server = await startSseServer({
+    frames: [
+      { choices: [{ index: 0, delta: { content: '让我用备份文件替换当前文件：\n' } }] },
+      { choices: [{ index: 0, delta: { content: '<｜DSML｜function_calls' } }] },
+      { choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] },
+    ],
+  })
+  try {
+    const adapter = createCroliAdapter({ credentials: credentialsFor(server.capture.url), catalog, log: () => {} })
+    const chunks = await collect(adapter, {
+      tools: [{ name: 'write_file', description: '写文件', parameters: { type: 'object', properties: {} } }],
+    })
+    const finish = chunks.at(-1)
+    assert.equal(finish.type, 'finish')
+    assert.equal(finish.reason.kind, 'error')
+    assert.equal(finish.reason.failure.code, 'TOOL_CALL_LOST')
+    assert.equal(finish.reason.failure.retryable, true)
+    // 标记本身不能漏进正文，但标记之前的正文保留
+    const text = chunks.filter((c) => c.type === 'text-delta').map((c) => c.text).join('')
+    assert.equal(text.includes('DSML'), false)
+    assert.ok(text.startsWith('让我用备份文件替换当前文件'))
+  } finally {
+    await server.close()
+  }
+})
+
+test('adapter: 标记 + 正常 tool_calls 时不误判', async () => {
+  const server = await startSseServer({
+    frames: [
+      { choices: [{ index: 0, delta: { content: '<｜DSML｜function_calls' } }] },
+      {
+        choices: [
+          {
+            index: 0,
+            delta: { tool_calls: [{ index: 0, id: 'call_9', function: { name: 'write_file', arguments: '{}' } }] },
+          },
+        ],
+      },
+      { choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] },
+    ],
+  })
+  try {
+    const adapter = createCroliAdapter({ credentials: credentialsFor(server.capture.url), catalog, log: () => {} })
+    const chunks = await collect(adapter, {
+      tools: [{ name: 'write_file', description: '写文件', parameters: { type: 'object', properties: {} } }],
+    })
+    assert.deepEqual(chunks.at(-1).reason, { kind: 'tool-calls' })
+    assert.equal(chunks.some((c) => c.type === 'text-delta'), false)
   } finally {
     await server.close()
   }
@@ -214,4 +333,35 @@ test('adapter: 错误码映射与 finish 语义', () => {
   assert.deepEqual(finishOf('length', false), { kind: 'max-tokens' })
   assert.deepEqual(finishOf(null, true), { kind: 'tool-calls' })
   assert.deepEqual(finishOf(undefined, false), { kind: 'stop' })
+})
+
+test('adapter: 实现宿主在注册/发请求阶段会同步调用的全部方法', async () => {
+  const adapter = createCroliAdapter({ credentials: credentialsFor('http://127.0.0.1:9') })
+  // providerRetryPolicy 是 registerAdapter() 内部同步调用的；缺了会 TypeError，
+  // 而且异常会被插件自己的 try/catch 吞掉 —— provider 静默消失，工具和路由却都还在。
+  for (const method of [
+    'providerInfo',
+    'providerRetryPolicy',
+    'imageRequestPricing',
+    'imageRequestTarget',
+    'listModels',
+    'resolveModel',
+    'prepareCall',
+    'stream',
+  ]) {
+    assert.equal(typeof adapter[method], 'function', `adapter 缺少 ${method}`)
+  }
+  assert.equal(adapter.providerInfo('croli-next').name.length > 0, true)
+  assert.equal(adapter.providerRetryPolicy('croli-next'), undefined)
+  assert.equal(adapter.imageRequestPricing('croli-next', 'm'), undefined)
+  assert.deepEqual(adapter.imageRequestTarget('croli-next', 'm', { width: 2, height: 3, bytes: 4 }), {
+    width: 2,
+    height: 3,
+    maxBytes: 4,
+  })
+
+  const prepared = await adapter.prepareCall('croli-next', 'grok-4.5')
+  assert.equal(prepared.model.id, 'grok-4.5')
+  assert.equal(prepared.model.provider, 'croli-next')
+  assert.equal(typeof prepared.stream, 'function')
 })

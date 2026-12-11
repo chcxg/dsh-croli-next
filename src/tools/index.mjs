@@ -32,9 +32,10 @@ export function pruneJson(value) {
  * @param {ReturnType<import('../dsh/usage.mjs').createUsageService>} deps.usage
  * @param {ReturnType<typeof import('../dsh/catalog.mjs').createCatalog>} deps.catalog
  * @param {(level: string, message: string) => void} deps.log
+ * @param {() => string[]} [deps.host] 宿主 llm 注册表里的 provider id 列表
  * @returns {any[]} 工具定义数组
  */
-export function buildTools({ credentials, usage, catalog, log }) {
+export function buildTools({ credentials, usage, catalog, log, host }) {
   const tools = []
 
   tools.push({
@@ -57,6 +58,7 @@ export function buildTools({ credentials, usage, catalog, log }) {
         balance: chip.balance,
         trialActive: chip.trial?.active ?? false,
         usageError: chip.error || undefined,
+        hostProviders: typeof host === 'function' ? host() : undefined,
       }
     },
   })

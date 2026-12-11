@@ -12,11 +12,23 @@
 import { DEFAULT_MODEL_ID } from '../core/constants.mjs'
 import { CredentialError, UpstreamError } from '../core/errors.mjs'
 import { openChatStream } from '../upstream/chat.mjs'
-import { fallbackEntry } from './catalog.mjs'
+import { DEFAULT_REASONING_EFFORT, fallbackEntry, reasoningEffortsFor } from './catalog.mjs'
 import { toChatMessages, toChatTools } from './messages.mjs'
 
 export const PROVIDER_ID = 'croli-next'
-export const PROVIDER_NAME = 'Croli 免费模型 · 新版'
+export const PROVIDER_NAME = 'Croli 免费模型'
+
+/**
+ * 上游到底认不认 `reasoning_effort`：实测（scripts/probe-reasoning.mjs）claude 系
+ * 不传时 reasoning 有内容（117 字符），传 low/high 后 reasoning 直接变 0 —— 也就是
+ * 网关把这个参数实现成了「关思考」。既然用户选档位是为了**调强度**，那就别让
+ * claude 系吃这个参数；其余家（gpt / grok / gemini / deepseek）实测传了无害，
+ * 且 OpenAI 规范的推理模型本来就吃它，所以按模型族放行。
+ * @param {string} model
+ */
+function forwardsReasoningEffort(model) {
+  return !/^claude/i.test(String(model ?? ''))
+}
 
 /**
  * 构造一个「宿主能读懂」的失败：普通 Error + 自己的 code + 自己的 failure 快照。
@@ -123,6 +135,40 @@ export function createCroliAdapter({ credentials, catalog, log, onChatDone }) {
       return { id: provider, name: PROVIDER_NAME }
     },
 
+    /**
+     * 宿主在 `registerAdapter()` 里会**同步调用**这个方法；缺了它整条注册直接
+     * TypeError，provider 会静默消失（工具/路由都还在，最容易被误判成「已加载」）。
+     * 返回 undefined 表示沿用宿主默认重试策略（dsh-llm-retry 接管）。
+     */
+    providerRetryPolicy() {
+      return undefined
+    },
+
+    /** 我们只发文本，没有请求级图片计价。 */
+    imageRequestPricing() {
+      return undefined
+    },
+
+    /** 没有图片处理链路，原样透传尺寸。 */
+    imageRequestTarget(_provider, _model, image) {
+      return { width: image.width, height: image.height, maxBytes: image.bytes }
+    },
+
+    /**
+     * 把「解析模型元数据」和「真正发请求」绑在同一次调用上。
+     * 宿主会调它拿 PreparedAdapterCall；缺了同样会导致对话直接失败。
+     * @param {string} provider
+     * @param {string} model
+     * @param {AbortSignal} [signal]
+     */
+    async prepareCall(provider, model, signal) {
+      const resolved = await this.resolveModel(provider, model, signal)
+      return {
+        model: resolved,
+        stream: (options) => this.stream(options),
+      }
+    },
+
     /** @param {string} provider */
     async listModels(provider) {
       let entries
@@ -156,18 +202,14 @@ export function createCroliAdapter({ credentials, catalog, log, onChatDone }) {
         inputModalities: ['text'],
         context: { contextWindow: entry.contextWindow },
         defaultMaxTokens: entry.maxTokens,
+        // 思考档位：efforts 的顺序就是选择器里的顺序（宿主约定「由弱到强」），每项必须是
+        // { id, name, description? }。第一档 default = 不传 reasoning_effort，并声明成
+        // defaultEffort，保证用户永远能退回「默认」（详见 catalog.mjs 的 REASONING_EFFORTS）。
+        reasoning: { efforts: reasoningEffortsFor(entry.id), defaultEffort: DEFAULT_REASONING_EFFORT },
       }
-      if (entry.reasoning) {
-        info.reasoning = {
-          efforts: [
-            { id: 'low', name: '低' },
-            { id: 'medium', name: '中' },
-            { id: 'high', name: '高' },
-          ],
-          defaultEffort: 'medium',
-        }
-        info.systemPromptUpdate = true
-      }
+      // 刻意不声明 systemPromptUpdate（只接受 'in-history'）：
+      // 宿主对它的校验很严，填错整组模型会被丢进 catalog.failures —— GUI 里就是
+      // 「这组模型加载失败」。上游没有「中途换系统提示」的语义，不声明即可。
       return info
     },
 
@@ -198,6 +240,7 @@ export function createCroliAdapter({ credentials, catalog, log, onChatDone }) {
       let sawToolCall = false
       let finishReason = null
       let truncated = false
+      let markerSeen = false
       /** @type {any} */
       let usage = null
 
@@ -222,10 +265,14 @@ export function createCroliAdapter({ credentials, catalog, log, onChatDone }) {
         const creds = await credentials.get()
         const messages = toChatMessages(options)
         const tools = toChatTools(options.tools)
-        const reasoningEffort = entry.reasoning && typeof options.reasoningEffort === 'string'
-          ? options.reasoningEffort
-          : undefined
-
+        // 思考档位：宿主只在用户显式选档时给 reasoningEffort；传不传见 forwardsReasoningEffort。
+        // default 档表示「不传」，所以这里直接折成 undefined。
+        const effort =
+          typeof options.reasoningEffort === 'string'
+          && options.reasoningEffort !== DEFAULT_REASONING_EFFORT
+          && forwardsReasoningEffort(entry.id)
+            ? options.reasoningEffort
+            : undefined
         events = await openChatStream({
           model: entry.id,
           messages,
@@ -236,7 +283,7 @@ export function createCroliAdapter({ credentials, catalog, log, onChatDone }) {
           privateKey: creds.privateKey,
           maxTokens: options.maxTokens,
           temperature: options.temperature,
-          reasoningEffort,
+          reasoningEffort: effort,
           signal: controller.signal,
         })
 
@@ -278,7 +325,15 @@ export function createCroliAdapter({ credentials, catalog, log, onChatDone }) {
                 block.name = state.name
                 block.args = state.args
                 state.blockIndex = blockIndex
-                yield { type: 'tool-call-delta', index: blockIndex, id: state.id, name: state.name }
+                // 宿主的 chunk 校验器强制要求 tool-call-delta 带字符串 argumentsDelta，
+                // 且 name 一旦出现就必须是字符串（undefined 也会被判非法）。
+                yield {
+                  type: 'tool-call-delta',
+                  index: blockIndex,
+                  id: state.id,
+                  argumentsDelta: '',
+                  ...(state.name ? { name: state.name } : {}),
+                }
                 if (state.args.length > 0) {
                   yield { type: 'tool-call-delta', index: blockIndex, id: state.id, name: state.name, argumentsDelta: state.args }
                   state.emitted = state.args.length
@@ -315,6 +370,9 @@ export function createCroliAdapter({ credentials, catalog, log, onChatDone }) {
             case 'truncated':
               truncated = true
               break
+            case 'dsml_marker':
+              markerSeen = true
+              break
             default:
               break
           }
@@ -344,6 +402,21 @@ export function createCroliAdapter({ credentials, catalog, log, onChatDone }) {
 
         if (controller.signal.aborted) {
           yield { type: 'finish', reason: { kind: 'aborted', failure: { message: '对话已取消', code: 'ABORTED' } } }
+        } else if (markerSeen && !sawToolCall && finishReason !== 'tool_calls') {
+          // 实测：DeepSeek 在长上下文里偶尔先吐工具调用标记，静默一两分钟后直接 finish(stop)，
+          // 一个 tool_calls 都没有。宿主会把这种收尾当成正常结束 → 对话"无声中断"。
+          // 标成 retryable，让宿主的重试层再发一次。
+          yield {
+            type: 'finish',
+            reason: {
+              kind: 'error',
+              failure: {
+                message: '上游截断了工具调用：模型已开始输出工具调用标记，但流里没有任何 tool_calls。再发一次通常能恢复。',
+                code: 'TOOL_CALL_LOST',
+                retryable: true,
+              },
+            },
+          }
         } else if (truncated && finishReason === null) {
           yield {
             type: 'finish',

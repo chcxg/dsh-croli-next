@@ -1,7 +1,7 @@
 /**
  * 协议层常量。所有 URL / UA / 凭据名都集中在这里，方便上游变动时一处改。
  *
- * 出处：magpie-croli 协议规格 `D:\work\_spec\croli-protocol.md` §11.1。
+ * 取值依据：Croli 网关实测（2026-12）；UA 必须与官方客户端一致才能过鉴权。
  */
 
 /** 免费池网关基址（OpenAI Chat-Completions 兼容）。 */
@@ -33,11 +33,19 @@ export const TIMEOUTS = {
   credits: 30_000,
   ops: 30_000,
   models: 30_000,
-  chatTotal: 300_000,
+  /**
+   * 流式对话的空闲上限：从「最后一个字节」算起。实测 DeepSeek 在长上下文里
+   * 单次思考可能憋 1 分钟以上不出任何字节，90s 会误杀（宿主再重试就是「卡住」）。
+   */
+  chatIdle: 180_000,
+  /** 单次流式对话的总上限，超了才真的放弃。 */
+  chatTotal: 900_000,
   deviceKey: 20_000,
 }
 
-/** 刷新提前量：新会话实测 24 小时，提前 6 小时刷新。 */
+/**
+ * 刷新提前量：新会话实测 24 小时有效，提前 6 小时续期。
+ */
 export const REFRESH_LEAD_MS = 6 * 60 * 60 * 1000
 
 /** 上一条流式响应的事件流上限。 */
@@ -47,7 +55,7 @@ export const MAX_STREAM_BYTES = 32 * 1024 * 1024
  * 目录拿不到时用来兜底的模型 id。只在「没凭据/网关抖」时出现，
  * 真实列表以 `GET /v1/models` 为准（用户可以在 model 选择器里改）。
  */
-export const DEFAULT_MODEL_ID = 'grok-4.5'
+export const DEFAULT_MODEL_ID = 'gpt-5.6-luna'
 
 /** 请求签名需要的四个头。 */
 export const SIGNATURE_HEADERS = [

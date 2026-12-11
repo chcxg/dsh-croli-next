@@ -1,12 +1,12 @@
 # dsh-croli-next
 
-把 **Croli 免费模型** 接进 DeepSeek Harness 的新插件（与仓库里的旧 `dsh-croli` 独立，零依赖）。
+把 **Croli 免费模型** 接进 DeepSeek Harness 的零依赖插件。
 
 它做三件事：
 
-1. **provider `croli-next`**（显示名「Croli 免费模型 · 新版」）—— 在模型选择器里出现，走 Croli 网关的 OpenAI 兼容接口（`https://ds.croli.net/v1`），支持流式正文、思考内容、工具调用、usage；每请求带设备签名（`x-croli-signature` 等）。provider id 与旧插件 `dsh-croli` 不同，所以两版可以同时启用、互不冲突。
+1. **provider `croli-next`**（显示名「Croli 免费模型」）—— 在模型选择器里出现，走 Croli 网关的 OpenAI 兼容接口（`https://ds.croli.net/v1`），支持流式正文、思考内容、工具调用、usage；每请求带设备签名（`x-croli-signature` 等）。
 2. **6 个工具** —— `croli_status` / `croli_login` / `croli_credits` / `croli_checkin` / `croli_invite` / `croli_models`，让模型自己查状态、导入登录态、签到领积分。
-3. **输入框积分 chip** —— 显示积分余额 + 今日免费额度用量，点开有任务列表和「签到」按钮；聊完一轮会在后台补签到 / 上报首次对话（可关）。
+3. **输入框积分 chip** —— 显示积分余额 + 今日免费额度用量，点开有任务列表和「签到」按钮；聊完一轮会在后台补签到 / 上报首次对话，另有定时补签兜底「一整天没用模型」的情况（可关）。
 
 ## 凭据从哪来
 
@@ -18,31 +18,61 @@
 
 所以正常路径是：**官方客户端登录一次 → 插件自动导入 → 直接用**。
 
+## 隐私与风险
+
+- **不收集、不上报**：插件只在本机读写 `%APPDATA%\croli\auth.json`、Windows 凭据管理器里的设备私钥，以及 `~/.dsh/croli-next/state.json`；所有网络请求只发往 Croli 官方域名（`api.croli.net` / `ds.croli.net`）。
+- **没有内置凭据**：每个使用者都要在本机装一次 Croli 官方客户端并登录，插件才能读到会话与设备私钥；凭据不跨机器迁移。
+- **非官方实现**：签名、UA、接口都按官方客户端行为对齐，上游随时可能改；可能触发风控或接口封堵，是否公开请自行权衡。
+- **只监听本机**：Web 接口挂在宿主回环地址上，非本机来源直接 403。
+
 ## 装到 DSH
 
-开发期用 `link:`：
+开发期直接用本地路径：
 
-1. 在 profile 的 `package.json` 里加依赖：`"dsh-croli-next": "link:D:\\work\\dsh-croli-next"`
+1. 在 profile 的 `package.json` 里加依赖：`"dsh-croli-next": "link:<插件目录>"`
 2. 在 `dsh.profile.bundles` 数组里加 `"dsh-croli-next"`
-3. 重启 / 重载 DSH，模型选择器里应出现「Croli 免费模型 · 新版」
+3. 重启 / 重载 DSH，模型选择器里应出现「Croli 免费模型」
 
-与旧 `dsh-croli` 并存不需要额外操作：两个包名、provider id、HTTP 路由前缀都不同。
+从 GitHub 安装也可以走 pnpm 的 git 依赖（`"dsh-croli-next": "github:<user>/<repo>"`），只要仓库里带着 `index.mjs`、`client.js`、`cordis.patch.yml` 和 `src/`。
 
 `cordis.patch.yml` 负责把包插进 Cordis 树；宿主加载时会读本包的 `dsh.bundle.patch` 与 `dsh.client.platform: "web"`。
 
+## 界面在哪
+
+- **输入框左边**：`Croli 积分` chip，一眼看余额；点开是小面板（余额 / 今日免额 / 今日任务 / 签到 / 刷新），60 秒自动刷新，页面隐藏时不打请求。
+- **设置 → Croli 账户**：完整页签。余额、今日免额进度条、任务列表与一键签到、邀请码与邀请链接（可复制）、登录状态与设备凭据状态。
+- **模型选择器**：`Croli 免费模型` 分组下有 4 个聊天模型；选中模型后旁边有「思考强度」四档（默认 / 低 / 中 / 高），选「默认」就是不往上塞 `reasoning_effort`，任何时候都能退回。
+
 ## 配置
 
-`cordis.patch.yml` 的 `config:` 支持两个键（都可省略）：
+`cordis.patch.yml` 的 `config:` 支持三个键（都可省略）：
 
 ```yaml
 config:
   stateFile: 'D:\\path\\state.json'  # 默认 ~/.dsh/croli-next/state.json
-  autoCheckin: true                  # 聊完自动补签到 + 首次对话上报
+  autoCheckin: true                  # 自动签到 + 首次对话上报（总开关）
+  checkinIntervalMs: 1800000         # 补签检查间隔，默认 30 分钟（最小 5 分钟，最大 1 天）
 ```
+
+## 自动签到怎么触发
+
+两条路，互相兜底：
+
+1. **每轮对话结束**（`onChatDone`）——正常用着的时候走这条，最即时。
+2. **定时检查**（`startDailyCheckin`，默认每 30 分钟）——给「一整天没碰 croli 模型」的情况兜底。只要 DSH 端口开着、跨过零点，最迟 30 分钟内就会补上；启动后 10 秒也会先补一次当天漏掉的签到。
+
+两路都调同一个幂等的 `afterChatCompleted()`：今天签过就在本地 `state.ops.lastCheckinPeriod` 直接返回，不发请求，所以高频检查只花一次本地读。失败只记 `warn`，不影响聊天。
+
+**唯一盖不住的情况**：那天 DSH 压根没启动过。插件活在 DSH 进程里，进程不在就没人跑定时器。想连这个都覆盖，只能加一个系统级计划任务，让它在每天固定时间拉起 DSH 后打 `/dsh-croli-next/api/checkin`；但那样会多开一个宿主实例，反而更容易把状态文件写乱，我没默认做。真需要的话告诉我，我按「不启 DSH、直接走设备密钥 + refresh token」的独立脚本给你写，前提是那个脚本和插件共用同一份状态文件、串行刷新，避免 Clerk 的 refresh token 旋转互相作废。
 
 ## 能力边界
 
 - 只声明 `text` 模态：图片 / 文件附件会被降级成占位文本（免费池通道本来也只吃文本）。
+- 只放聊天模型：上游 `/models` 不带类型字段，按名字挡住画图/语音/向量模型（`seedream`、`dall-e`、`whisper`、`embedding` 等）。当前可对话的是 6 个：`gpt-5.6-luna`、`gpt-5.6-sol`、`gpt-6.1-sol`、`claude-opus-5.5`、`claude-sonnet-5`、`DeepSeek-V4.1-Flash`；`bytedance-seed/seedream-5-5` 是画图模型，进对话只会报 `request_too_long`。
+- **思考档位**：`resolveModel()` 给每个模型声明 `default / low / medium / high` 四档，并把 `default` 声明成 `defaultEffort`——宿主自带的英文「Default」入口只在适配器不声明 `defaultEffort` 时出现，与其依赖它，不如自己给一个中文「默认」档，保证选了档位之后还能退回去。`default` 不会透传成参数；其余档透传成 `reasoning_effort`，**claude 系除外**：实测（`scripts/probe-reasoning.mjs`）上游收到这个参数后 claude 反而不吐思考内容，所以按模型族过滤。思考过程本身始终透传：模型吐 `reasoning_content` 就显示成思考块。
+- 会剥掉 DSML 残片：DeepSeek 系在工具调用前会把 `<｜DSML｜function_calls` 这个特殊 token 当正文吐出来，真正的调用随后以标准 `tool_calls` 到达。`src/upstream/dsml.mjs` 按流式分片剥掉它（`scripts/probe-tools.mjs` 可复现），**并且**在把历史消息回传给上游前再清一遍 —— 旧会话里存下的残片会诱导模型继续吐 token 而不给参数，宿主看到的就是「模型调用工具时没有给出参数」反复重试。
+- **上下文长度**：上游 `/models` 不带上下文窗口，所以按厂商公布的窗口补了一张能力表 —— `DeepSeek-V4.1-Flash` 1,048,576、`gpt-5.6-luna` / `claude-opus-5.5` 1,000,000、`gpt-6.1-sol` 1,050,000，未知模型才退回 128k。上游哪天真的回了 `context_length`，以它为准（`normalizeEntry` 里上游优先）。输出上限统一按 32k 截断，避免宿主默认请求过大的 `max_tokens`。
+- 流式超时按「最后一片数据」计时（`TIMEOUTS.chatIdle` = 180s，总上限 900s）。DeepSeek 长上下文里单次思考可能一分多钟不出字节，按总时长或固定 90s 一刀切会误杀成 `TRANSPORT`，宿主再重试就是「卡住然后结束」。
 - 不自己重试：宿主的 `dsh-llm-retry` 已经接管重试与退避；`failure.code` 按它的词表给（`AUTH`/`QUOTA`/`RATE_LIMIT`/`SERVER`/`HTTP_n`/`TIMEOUT`/`TRANSPORT`）。
 - 非官方客户端：签名与 UA 都按官方客户端行为实现，用于个人接入；上游改协议时可能失效。
 - 工具与 Web API 只读本机状态，不代理任意 URL。
@@ -51,10 +81,10 @@ config:
 
 ```powershell
 cd D:\work\dsh-croli-next
-node --test test/
+node --test
 ```
 
-`test/credentials.test.mjs` 覆盖状态文件、auth.json 读写、relay 资源选择；`test/adapter.test.mjs` 用一个本地 SSE 服务器跑完整的 chunk 协议（文本/思考/工具调用/usage/finish 顺序、401 的错误收尾）；`test/plugin.test.mjs` 用假 ctx 验证注册与降级。
+`test/credentials.test.mjs` 覆盖状态文件、auth.json 读写、relay 资源选择；`test/adapter.test.mjs` 用一个本地 SSE 服务器跑完整的 chunk 协议（文本/思考/工具调用/usage/finish 顺序、思考档位透传策略、401 的错误收尾）；`test/messages.test.mjs` 验证历史里的 DSML 残片会被清掉；`test/http.test.mjs` 验证空闲超时按最后一片数据重置；`test/catalog.test.mjs` 管模型目录的过滤与兜底；`test/client.test.mjs` 用 vm 跑一遍 client.js，验证槽位注册与组件首帧渲染；`test/plugin.test.mjs` 用假 ctx 验证注册、降级与定时补签的启停。目前共 43 条，全绿。
 
 排障脚本：`node scripts/debug-adapter.mjs`（本地假上游，只打 chunk，不发真实请求）。
 
@@ -62,7 +92,7 @@ node --test test/
 
 ```
 index.mjs                 插件入口（apply）
-client.js                 Web 端积分 chip
+client.js                 Web 端：积分 chip + 设置里的「Croli 账户」页
 src/core/                 常量、错误分层
 src/protocol/             HTTP 直连、设备签名
 src/upstream/             chat / models / SSE / 响应分类
@@ -73,3 +103,23 @@ src/tools/                6 个工具定义
 src/http/routes.mjs       /dsh-croli-next/api/*
 test/                     node:test
 ```
+
+## 排障：模型没出现在模型选择器里
+
+宿主对 adapter 是「鸭子类型 + 同步调用」，漏一个方法不会报「加载失败」，只会静默不生效：
+
+1. `registerAdapter()` 内部会**同步**调用 `providerInfo()` 和 `providerRetryPolicy()`。缺任意一个就抛 `TypeError`，provider 根本不注册；而工具与 Web 路由照常工作，最容易被误判成「插件已加载」。
+2. 模型元数据在 `resolveModel()` 的返回值上校验：`systemPromptUpdate` 只接受 `'in-history'`；`reasoning.efforts` 必须非空且 `defaultEffort` 要在其中；`context.contextWindow` 必须是正整数。填错任一项，**整组**模型会进 `catalog.failures`，界面显示「加载失败」。
+3. 自检接口：`http://127.0.0.1:<GUI端口>/dsh-croli-next/api/diag`，确认 `providers` 含 `croli-next`、`models["croli-next"]` 有模型、`resolved["croli-next"]` 不是 `ERR` 开头，`applyErrors` 为空。三项都过才算真挂上。
+
+## 排障：对话「无声中断」
+
+现象：模型说了一句「现在我来改文件」，然后对话直接结束，没有报错、没有工具调用。
+
+原因（已实测取证）：DeepSeek 在长上下文里偶发先吐工具调用标记 `<｜DSML｜function_calls`，随后连接静默一两分钟，最后以 `finish_reason: "stop"` 关闭，`tool_calls` 一个都没有。宿主把 `stop` 当正常结束，于是「什么都没发生」。
+
+处理：0.2.5 起 adapter 会记住流里是否出现过 DSML 标记；出现过却没有 `tool_calls` 时，收尾从 `stop` 改成 `error` + `TOOL_CALL_LOST`（带 `retryable: true`）。这样界面上会明确显示「上游截断了工具调用」，重试或再发一句就能继续，而不是毫无提示地停下。
+
+如果重试仍失败，说明上游确实在截断长上下文，可依次尝试：换更短的模型（如 `gpt-5.6-luna`）、把上下文压小、或在本会话里重开一条对话。
+
+

@@ -6,9 +6,20 @@
  */
 
 import { textOf } from '../upstream/chat.mjs'
+import { stripDsml } from '../upstream/dsml.mjs'
 
 /** 图片/文件块：本通道只声明文本能力，降级成占位说明而不是把 base64 发出去。 */
 const ATTACHMENT_PLACEHOLDER = '[附件已省略：croli 免费池通道只声明文本能力]'
+
+/**
+ * 历史里可能残留 `<｜DSML｜…` 垃圾（有客户端把它当正文存进过会话）。回传给模型会让它
+ * 有样学样继续吐 token、却不出真正的 tool_calls —— 宿主的反应就是「参数缺失」重试。
+ * 所以发送前统一清一遍。
+ * @param {string} text
+ */
+function clean(text) {
+  return text.includes('<｜') ? stripDsml(text) : text
+}
 
 /**
  * 单块 → 文本。text 之外的内容不进入文本通道。
@@ -72,16 +83,16 @@ function toOne(message) {
   if (!message || typeof message !== 'object') return null
   switch (message.role) {
     case 'system': {
-      const text = partsText(message.content)
+      const text = clean(partsText(message.content))
       return text ? { role: 'system', content: text } : null
     }
     case 'user': {
-      const text = partsText(message.content)
+      const text = clean(partsText(message.content))
       // 空内容会被部分上游拒掉，给一个空格占位
       return { role: 'user', content: text || ' ' }
     }
     case 'assistant': {
-      const content = partsText(message.content)
+      const content = clean(partsText(message.content))
       const reasoning = reasoningText(message.content)
       const toolCalls = toolCallsOf(message.content)
       const out = { role: 'assistant', content: content || null }
@@ -91,7 +102,7 @@ function toOne(message) {
     }
     case 'tool':
     case 'tool-result': {
-      const text = partsText(message.content)
+      const text = clean(partsText(message.content))
       const id = message.toolCallId ?? message.tool_call_id ?? ''
       return {
         role: 'tool',

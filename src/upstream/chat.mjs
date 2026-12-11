@@ -10,6 +10,7 @@ import { httpJson, httpStream } from '../protocol/http.mjs'
 import { signRequest } from '../protocol/sign.mjs'
 import { classifyFailure, messageOf } from './status.mjs'
 import { readSseData, isDone } from './sse.mjs'
+import { createDsmlFilter } from './dsml.mjs'
 import { CroliError, UpstreamError } from '../core/errors.mjs'
 import { BASE_URL, OFFICIAL_UA, TIMEOUTS } from '../core/constants.mjs'
 
@@ -156,6 +157,8 @@ export async function chatOnce(request) {
 export async function* foldStream(stream, signal) {
   /** @type {Map<number, {id?: string, name?: string, started: boolean}>} */
   const toolCalls = new Map()
+  // DeepSeek 系会在正文里塞「工具调用」特殊 token 的开头，这里统一剥掉
+  const dsml = createDsmlFilter()
   let sawDone = false
   let sawFinish = false
   let sawAny = false
@@ -198,7 +201,8 @@ export async function* foldStream(stream, signal) {
     const text = textOf(delta.content)
     if (text) {
       sawAny = true
-      yield { type: 'text', text }
+      const clean = dsml.push(text)
+      if (clean) yield { type: 'text', text: clean }
     }
 
     if (Array.isArray(delta.tool_calls)) {
@@ -232,6 +236,12 @@ export async function* foldStream(stream, signal) {
       yield { type: 'finish', reason: choice.finish_reason }
     }
   }
+
+  const tail = dsml.flush()
+  if (tail) yield { type: 'text', text: tail }
+
+  // 标记出现过但始终没有 tool_calls：上游把工具调用截断了（实测会先静默一两分钟再 close）
+  if (dsml.sawMarker()) yield { type: 'dsml_marker' }
 
   if (!sawDone && !sawFinish) {
     // 连接被上游掐断：如果已经有正文，调用方会把它当截断处理，这里只标记
