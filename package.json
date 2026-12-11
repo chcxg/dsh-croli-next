@@ -1,6 +1,7 @@
 {
   "name": "dsh-croli-next",
   "version": "0.2.9",
+  "license": "MIT",
   "private": true,
   "type": "module",
   "description": "把 Croli 免费模型接入 DeepSeek Harness：provider、积分/签到工具、输入框积分 chip",
