@@ -134,7 +134,19 @@ export function createCredentialManager({
       refreshed = await refresh({ refreshToken: session.refreshToken })
     } catch (error) {
       // 只有「确定性拒绝」才进冷却；网络/5xx 下一次还可以再试
-      if (error instanceof CredentialError) failedRefresh = { token: session.refreshToken, error, at: now() }
+      if (error instanceof CredentialError) {
+        failedRefresh = { token: session.refreshToken, error, at: now() }
+        // 登录态已被上游判死：把「另一套登录」——缓存的网关 Key——也一起作废。
+        // 否则对话会继续用旧 csk_ Key 静默成功，用户以为登录还有效，直到 Key 过期才炸。
+        cached = null
+        try {
+          store.update((state) => {
+            delete state.gateway
+          })
+        } catch (storeError) {
+          log('warn', `清除缓存网关 Key 失败：${storeError?.message ?? storeError}`)
+        }
+      }
       throw error
     }
     failedRefresh = null

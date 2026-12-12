@@ -36,6 +36,8 @@ async function setup() {
       uid: 'u1',
       importedAt: base - 3_600_000,
     },
+    // 模拟「另一套登录」：之前凭 Clerk 换到、仍然缓存的网关 Key
+    gateway: { key: 'csk_cached', baseUrl: 'https://ds.croli.net/v1', models: ['m1'], obtainedAt: base - 3_600_000 },
   })
   const calls = { refresh: 0 }
   const manager = createCredentialManager({
@@ -52,6 +54,7 @@ async function setup() {
   })
   return {
     manager,
+    store,
     calls,
     advance: (ms) => {
       clock += ms
@@ -60,10 +63,11 @@ async function setup() {
 }
 
 test('续期被上游拒绝：第一轮立即报错，第二轮直接快速失败不再撞网络', async () => {
-  const { manager, calls, advance } = await setup()
+  const { manager, store, calls, advance } = await setup()
 
   await assert.rejects(() => manager.get(), /登录态已失效/)
   assert.equal(calls.refresh, 1, '第一次应该真的尝试续期')
+  assert.equal(store.load().gateway, undefined, '登录已失效时缓存的网关 Key 也要作废，不能继续静默连通')
 
   advance(1000)
   await assert.rejects(() => manager.get(), /登录态已失效/)
