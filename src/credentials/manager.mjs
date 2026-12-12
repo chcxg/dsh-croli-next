@@ -35,6 +35,8 @@ import { createStore } from './store.mjs'
  * @param {(level: string, message: string) => void} [options.log]
  * @param {{get: () => Promise<{privateKey: import('node:crypto').KeyObject, deviceId: string}>}} [options.deviceKeys]
  * @param {number} [options.refreshLeadMs]
+ * @param {typeof refreshClerkSession} [options.refresh]
+ * @param {number} [options.refreshFailTtlMs] 续期被上游「确定性拒绝」后，多久内不再重试（快速失败）
  */
 export function createCredentialManager({
   store = createStore(),
@@ -42,6 +44,8 @@ export function createCredentialManager({
   log = () => {},
   deviceKeys = { get: loadDeviceKey },
   refreshLeadMs = REFRESH_LEAD_MS,
+  refresh = refreshClerkSession,
+  refreshFailTtlMs = 5 * 60 * 1000,
 } = {}) {
   /** @type {CallCredentials | null} */
   let cached = null
@@ -49,10 +53,18 @@ export function createCredentialManager({
   let inflight = null
   /** @type {{privateKey: import('node:crypto').KeyObject, deviceId: string} | null} */
   let device = null
+  /**
+   * 上游明确拒绝过这个 refresh_token：记住失败，冷却期内直接抛，不再花时间重试。
+   * 这样「登录失效」是几毫秒内报错，而不是每次调用都撞一遍网络。
+   * @type {{token: string, error: CredentialError, at: number} | null}
+   */
+  let failedRefresh = null
 
   async function ensureDevice() {
     if (device) return device
+    const startedAt = now()
     device = await deviceKeys.get()
+    log('info', `设备凭据就绪（${now() - startedAt}ms）`)
     return device
   }
 
@@ -109,8 +121,24 @@ export function createCredentialManager({
       )
     }
 
+    // 冷却期内直接快速失败：已经被上游确定性拒绝的 refresh_token 不该每调一次就撞一次网络
+    if (!force && failedRefresh && failedRefresh.token === session.refreshToken && now() - failedRefresh.at < refreshFailTtlMs) {
+      throw failedRefresh.error
+    }
+
     log('info', force ? '强制续期 Croli 登录态' : 'Croli 登录态临近过期，开始续期')
-    const refreshed = await refreshClerkSession({ refreshToken: session.refreshToken })
+    const refreshStartedAt = now()
+    /** @type {Awaited<ReturnType<typeof refreshClerkSession>>} */
+    let refreshed
+    try {
+      refreshed = await refresh({ refreshToken: session.refreshToken })
+    } catch (error) {
+      // 只有「确定性拒绝」才进冷却；网络/5xx 下一次还可以再试
+      if (error instanceof CredentialError) failedRefresh = { token: session.refreshToken, error, at: now() }
+      throw error
+    }
+    failedRefresh = null
+    log('info', `Croli 登录态续期完成（${now() - refreshStartedAt}ms）`)
 
     const next = {
       accessToken: refreshed.accessToken,
@@ -148,6 +176,7 @@ export function createCredentialManager({
       let gateway = state.gateway
       const needsKey = force || !gateway?.key
       if (needsKey) {
+        const relayStartedAt = now()
         try {
           const picked = await exchangeGatewayKey({ accessToken: session.accessToken })
           gateway = { key: picked.key, baseUrl: picked.endpoint, models: picked.models, obtainedAt: now() }
@@ -156,7 +185,7 @@ export function createCredentialManager({
             next.device = { deviceId: keys.deviceId, checkedAt: now() }
           })
           state = store.load()
-          log('info', `已换取网关 Key（${picked.models.length} 个模型）`)
+          log('info', `已换取网关 Key（${picked.models.length} 个模型，${now() - relayStartedAt}ms）`)
         } catch (error) {
           // relay 挂了但本地还有旧 Key：继续用旧 Key，别把网络故障当登录失效
           if (gateway?.key && error instanceof UpstreamError && error.retryable !== false) {
