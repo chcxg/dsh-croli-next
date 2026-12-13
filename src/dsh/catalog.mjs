@@ -20,6 +20,15 @@ const NON_CHAT_HINT =
   /(?:seedream|seedance|dall-e|imagen|flux|sdxl|stable-diffusion|midjourney|nano-banana|tts|whisper|transcribe|embedding|embed-|rerank|moderation)/i
 
 /**
+ * 实测支持图片输入的模型（`GET /v1/models` 不返回模态字段，只能静态声明）。
+ *
+ * 依据 `scripts/probe-vision.mjs` 的实测：claude-opus-5.5 / DeepSeek-V4.1-Flash 都读到了
+ * 图片内容（promptTokens 197），gpt-6.1-sol 也吃图但很慢；gpt-5.6-luna 只算了 18 个文本
+ * token、正文为空，说明图片被上游丢掉，不能给它声明 image。
+ */
+const VISION_MODELS = new Set(['claude-opus-5.5', 'deepseek-v4.1-flash', 'gpt-6.1-sol'])
+
+/**
  * 上游 `/models` 只回 `id / object / created / owned_by / supported_endpoint_types`，
  * 不带上下文长度与输出上限。这里按厂商公布的窗口补一张能力表；上游将来若真带了
  * `context_length` 之类字段，仍以上游为准（见 normalizeEntry）。
@@ -55,6 +64,7 @@ export function modelSpecOf(id) {
  * @property {number} contextWindow
  * @property {number} maxTokens
  * @property {boolean} reasoning
+ * @property {boolean} vision
  */
 
 /** @param {any} item @returns {CatalogEntry | null} */
@@ -62,6 +72,7 @@ export function normalizeEntry(item) {
   const id = typeof item?.id === 'string' ? item.id.trim() : ''
   if (!id) return null
   if (NON_CHAT_HINT.test(id)) return null
+  const key = id.toLowerCase()
   const contextWindow = Number(item?.context_length ?? item?.context_window ?? item?.context ?? 0)
   const maxTokens = Number(item?.max_tokens ?? item?.max_output_tokens ?? 0)
   const spec = modelSpecOf(id)
@@ -73,6 +84,7 @@ export function normalizeEntry(item) {
     maxTokens: maxTokens > 0 ? Math.min(maxTokens, 32_768) : Math.min(spec?.maxOutput ?? 8192, 32_768),
     reasoning:
       item?.supports_reasoning === true || item?.reasoning === true || REASONING_HINT.test(id),
+    vision: item?.supports_vision === true || VISION_MODELS.has(key),
   }
 }
 
@@ -110,6 +122,7 @@ export function fallbackEntry() {
     contextWindow: spec?.contextWindow ?? 128_000,
     maxTokens: Math.min(spec?.maxOutput ?? 8192, 32_768),
     reasoning: true,
+    vision: false,
   }
 }
 
@@ -162,6 +175,7 @@ export function createCatalog({
           context_length: entry.contextWindow,
           max_tokens: entry.maxTokens,
           supports_reasoning: entry.reasoning,
+          supports_vision: entry.vision,
         }))
       })
     } catch {

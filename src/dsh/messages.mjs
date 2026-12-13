@@ -8,8 +8,11 @@
 import { textOf } from '../upstream/chat.mjs'
 import { stripDsml } from '../upstream/dsml.mjs'
 
-/** 图片/文件块：本通道只声明文本能力，降级成占位说明而不是把 base64 发出去。 */
-const ATTACHMENT_PLACEHOLDER = '[附件已省略：croli 免费池通道只声明文本能力]'
+/** 文件块：中转没有文件通道，降级成占位说明。 */
+const ATTACHMENT_PLACEHOLDER = '[附件已省略：该通道只支持文本与图片]'
+
+/** 图片块：模型没声明 image 能力、或附件读取失败时的占位。 */
+const IMAGE_PLACEHOLDER = '[图片已省略：当前模型不支持图片输入或附件不可读]'
 
 /**
  * 历史里可能残留 `<｜DSML｜…` 垃圾（有客户端把它当正文存进过会话）。回传给模型会让它
@@ -116,15 +119,67 @@ function toOne(message) {
 }
 
 /**
- * @param {{messages?: any[], system?: string}} options
- * @returns {any[]}
+ * user 消息：有图片时转成 OpenAI 的多段 content（text + image_url）。
+ * `resolveImage` 由适配器提供（读附件 + base64），没有就退回占位文本。
+ *
+ * @param {any} message
+ * @param {(ref: any) => Promise<{url: string} | null>} [resolveImage]
  */
-export function toChatMessages(options) {
+async function userContent(message, resolveImage) {
+  if (!Array.isArray(message.content)) {
+    const text = clean(partsText(message.content))
+    return text || ' '
+  }
+  /** @type {any[]} */
+  const parts = []
+  let hasImage = false
+  for (const block of message.content) {
+    if (!block || typeof block !== 'object') continue
+    if (block.type === 'text') {
+      const text = typeof block.text === 'string' ? clean(block.text) : ''
+      if (text) parts.push({ type: 'text', text })
+      continue
+    }
+    if (block.type === 'image') {
+      const ref = block.attachment ?? block.image ?? block
+      const resolved = resolveImage ? await resolveImage(ref) : null
+      if (resolved?.url) {
+        parts.push({ type: 'image_url', image_url: { url: resolved.url } })
+        hasImage = true
+      } else {
+        parts.push({ type: 'text', text: IMAGE_PLACEHOLDER })
+      }
+      continue
+    }
+    if (block.type === 'file') {
+      parts.push({ type: 'text', text: ATTACHMENT_PLACEHOLDER })
+    }
+  }
+  if (!hasImage) {
+    const text = parts.map((part) => part.text ?? '').join('')
+    return text || ' '
+  }
+  // 文本放前、图片放后：OpenAI 兼容中转两种顺序都收，先把指令文本摆前面更稳
+  const text = parts.filter((part) => part.type === 'text').map((part) => part.text).join('')
+  const images = parts.filter((part) => part.type === 'image_url')
+  return [...(text ? [{ type: 'text', text }] : []), ...images]
+}
+
+/**
+ * @param {{messages?: any[], system?: string}} options
+ * @param {{resolveImage?: (ref: any) => Promise<{url: string} | null>}} [helpers]
+ * @returns {Promise<any[]>}
+ */
+export async function toChatMessages(options, helpers = {}) {
   /** @type {any[]} */
   const out = []
   const system = typeof options?.system === 'string' ? options.system.trim() : ''
   if (system) out.push({ role: 'system', content: system })
   for (const message of options?.messages ?? []) {
+    if (message?.role === 'user') {
+      out.push({ role: 'user', content: await userContent(message, helpers.resolveImage) })
+      continue
+    }
     const converted = toOne(message)
     if (converted) out.push(converted)
   }

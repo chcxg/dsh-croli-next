@@ -67,8 +67,9 @@ config:
 
 ## 能力边界
 
-- 只声明 `text` 模态：图片 / 文件附件会被降级成占位文本（免费池通道本来也只吃文本）。
-- 只放聊天模型：上游 `/models` 不带类型字段，按名字挡住画图/语音/向量模型（`seedream`、`dall-e`、`whisper`、`embedding` 等）。当前可对话的是 6 个：`gpt-5.6-luna`、`gpt-5.6-sol`、`gpt-6.1-sol`、`claude-opus-5.5`、`claude-sonnet-5`、`DeepSeek-V4.1-Flash`；`bytedance-seed/seedream-5-5` 是画图模型，进对话只会报 `request_too_long`。
+- **图片输入**：只给实测吃图的模型声明 `image` 模态 —— `claude-opus-5.5`、`DeepSeek-V4.1-Flash`、`gpt-6.1-sol`；其余模型（如 `gpt-5.6-luna`）宿主会先把图片投影成占位文本，不会假装支持。图片经 `ctx.attachments.readImageRequest()` 读成字节、转成 OpenAI 的 `image_url` data URL 随消息发出，上限 2048² / 4MB；附件读不到只降级成占位文本，不影响整条对话。实测依据见 `scripts/probe-vision.mjs`（1×1 红点 PNG：claude-opus-5.5 / DeepSeek-V4.1-Flash 都答「红色」，`gpt-5.6-luna` 只算了 18 个文本 token）。
+- 文件附件仍降级成占位文本：中转没有文件通道。
+- 只放聊天模型：上游 `/models` 不带类型字段，按名字挡住画图/语音/向量模型（`seedream`、`dall-e`、`whisper`、`embedding` 等）。当前可对话的是 4 个：`gpt-5.6-luna`、`gpt-6.1-sol`、`claude-opus-5.5`、`DeepSeek-V4.1-Flash`；`bytedance-seed/seedream-5-5` 是画图模型，进对话只会报 `request_too_long`。
 - **思考档位**：`resolveModel()` 给每个模型声明 `default / low / medium / high` 四档，并把 `default` 声明成 `defaultEffort`——宿主自带的英文「Default」入口只在适配器不声明 `defaultEffort` 时出现，与其依赖它，不如自己给一个中文「默认」档，保证选了档位之后还能退回去。`default` 不会透传成参数；其余档透传成 `reasoning_effort`，**claude 系除外**：实测（`scripts/probe-reasoning.mjs`）上游收到这个参数后 claude 反而不吐思考内容，所以按模型族过滤。思考过程本身始终透传：模型吐 `reasoning_content` 就显示成思考块。
 - 会剥掉 DSML 残片：DeepSeek 系在工具调用前会把 `<｜DSML｜function_calls` 这个特殊 token 当正文吐出来，真正的调用随后以标准 `tool_calls` 到达。`src/upstream/dsml.mjs` 按流式分片剥掉它（`scripts/probe-tools.mjs` 可复现），**并且**在把历史消息回传给上游前再清一遍 —— 旧会话里存下的残片会诱导模型继续吐 token 而不给参数，宿主看到的就是「模型调用工具时没有给出参数」反复重试。
 - **上下文长度**：上游 `/models` 不带上下文窗口，所以按厂商公布的窗口补了一张能力表 —— `DeepSeek-V4.1-Flash` 1,048,576、`gpt-5.6-luna` / `claude-opus-5.5` 1,000,000、`gpt-6.1-sol` 1,050,000，未知模型才退回 128k。上游哪天真的回了 `context_length`，以它为准（`normalizeEntry` 里上游优先）。输出上限统一按 32k 截断，避免宿主默认请求过大的 `max_tokens`。
@@ -84,7 +85,7 @@ cd D:\work\dsh-croli-next
 node --test
 ```
 
-`test/credentials.test.mjs` 覆盖状态文件、auth.json 读写、relay 资源选择；`test/adapter.test.mjs` 用一个本地 SSE 服务器跑完整的 chunk 协议（文本/思考/工具调用/usage/finish 顺序、思考档位透传策略、401 的错误收尾）；`test/messages.test.mjs` 验证历史里的 DSML 残片会被清掉；`test/http.test.mjs` 验证空闲超时按最后一片数据重置；`test/catalog.test.mjs` 管模型目录的过滤、兜底与「登录失效时用目录快照顶上」；`test/client.test.mjs` 用 vm 跑一遍 client.js，验证槽位注册与组件首帧渲染；`test/plugin.test.mjs` 用假 ctx 验证注册、降级与定时补签的启停。目前共 52 条，全绿。
+`test/credentials.test.mjs` 覆盖状态文件、auth.json 读写、relay 资源选择；`test/adapter.test.mjs` 用一个本地 SSE 服务器跑完整的 chunk 协议（文本/思考/工具调用/usage/finish 顺序、思考档位透传策略、401 的错误收尾、图片转 data URL 与纯文本模型的降级）；`test/messages.test.mjs` 验证历史里的 DSML 残片会被清掉、图片块转多段 content；`test/http.test.mjs` 验证空闲超时按最后一片数据重置；`test/catalog.test.mjs` 管模型目录的过滤、兜底与「登录失效时用目录快照顶上」；`test/client.test.mjs` 用 vm 跑一遍 client.js，验证槽位注册与组件首帧渲染；`test/plugin.test.mjs` 用假 ctx 验证注册、降级与定时补签的启停。目前共 54 条，全绿。
 
 排障脚本：`node scripts/debug-adapter.mjs`（本地假上游，只打 chunk，不发真实请求）。
 
@@ -142,5 +143,4 @@ Croli 的登录态由 Clerk 管理：`refresh_token` 一旦被上游拒绝（客
 [MIT](LICENSE) © 2026 chcxg
 
 本插件与 Croli 官方无隶属关系；它只使用你自己账号的登录态调用你本就有权使用的接口。使用前请自行确认符合 Croli 的服务条款。
-
 

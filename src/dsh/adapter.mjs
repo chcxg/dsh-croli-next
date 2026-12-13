@@ -98,15 +98,63 @@ export function finishOf(reason, hasToolCalls) {
 }
 
 /**
+ * 把 DSH 的图片块读成 OpenAI 能吃的 data URL。
+ *
+ * 一个附件在一次请求里可能被引用多次，按 attachmentId 缓存；读取失败只记一次日志，
+ * 之后回落到文本占位（`[图片已省略…]`），不把整条对话拖崩。
+ *
+ * @param {() => any} attachmentsOf
+ * @param {AbortSignal} signal
+ * @param {(level: string, message: string) => void} logger
+ * @returns {(ref: any) => Promise<{url: string} | null>}
+ */
+function makeImageResolver(attachmentsOf, signal, logger) {
+  /** @type {Map<string, {url: string}>} */
+  const cache = new Map()
+  let warned = false
+  return async (ref) => {
+    const attachmentId = typeof ref?.attachmentId === 'string' ? ref.attachmentId : ''
+    if (attachmentId && cache.has(attachmentId)) return cache.get(attachmentId)
+    try {
+      const store = attachmentsOf()
+      if (!store || typeof store.readImageRequest !== 'function') {
+        throw new Error('宿主没有提供 attachments 服务')
+      }
+      const image = await store.readImageRequest(
+        ref,
+        { width: 2048, height: 2048, maxBytes: 4 * 1024 * 1024, imageTargetBytes: 4 * 1024 * 1024 },
+        signal,
+      )
+      if (!image?.data) throw new Error('附件读取结果为空')
+      const mediaType = image.mediaType || ref?.mediaType || 'image/png'
+      const value = { url: `data:${mediaType};base64,${Buffer.from(image.data).toString('base64')}` }
+      if (attachmentId) cache.set(attachmentId, value)
+      return value
+    } catch (error) {
+      if (!warned) {
+        warned = true
+        logger('warn', `图片读取失败，改用占位文本：${error?.message ?? error}`)
+      }
+      return null
+    }
+  }
+}
+
+/**
  * @param {object} options
  * @param {{get: (opts?: any) => Promise<{key: string, deviceId: string, privateKey: import('node:crypto').KeyObject}>}} options.credentials
  * @param {ReturnType<typeof import('./catalog.mjs').createCatalog>} options.catalog
  * @param {(level: string, message: string) => void} [options.log]
  * @param {(info: {model: string, finish: string, usage: any}) => void} [options.onChatDone]
+ * @param {() => any} [options.resolveAttachments] 宿主 attachments 服务（读图片字节用）
  */
-export function createCroliAdapter({ credentials, catalog, log, onChatDone }) {
+export function createCroliAdapter({ credentials, catalog, log, onChatDone, resolveAttachments }) {
   const logger = typeof log === 'function' ? log : () => {}
   const notify = typeof onChatDone === 'function' ? onChatDone : null
+  const attachmentsOf = typeof resolveAttachments === 'function' ? resolveAttachments : () => null
+
+  /** 模型能力：只有实测吃图的模型才声明 image，否则宿主会把图片投影成占位文本。 */
+  const capabilitiesOf = (entry) => (entry?.vision ? ['text', 'image'] : ['text'])
 
   /**
    * 选模型：目录里找得到就用它，找不到按兜底条目发（让上游给出明确报错）。
@@ -149,9 +197,12 @@ export function createCroliAdapter({ credentials, catalog, log, onChatDone }) {
       return undefined
     },
 
-    /** 没有图片处理链路，原样透传尺寸。 */
-    imageRequestTarget(_provider, _model, image) {
-      return { width: image.width, height: image.height, maxBytes: image.bytes }
+    /**
+     * 图片重编码上限：中转按 OpenAI 标准吃 data URL，2048² / 4MB 是保守值，
+     * 再大对延迟不友好（实测 gpt-6.1-sol 读一张 1×1 都要 64 秒）。
+     */
+    imageRequestTarget(_provider, _model, _image) {
+      return { width: 2048, height: 2048, maxBytes: 4 * 1024 * 1024, imageTargetBytes: 4 * 1024 * 1024 }
     },
 
     /**
@@ -185,7 +236,7 @@ export function createCroliAdapter({ credentials, catalog, log, onChatDone }) {
         id: entry.id,
         name: entry.name,
         description: entry.description,
-        inputModalities: ['text'],
+        inputModalities: capabilitiesOf(entry),
       }))
     },
 
@@ -201,7 +252,7 @@ export function createCroliAdapter({ credentials, catalog, log, onChatDone }) {
         id: entry.id,
         name: entry.name,
         description: entry.description,
-        inputModalities: ['text'],
+        inputModalities: capabilitiesOf(entry),
         context: { contextWindow: entry.contextWindow },
         defaultMaxTokens: entry.maxTokens,
         // 思考档位：efforts 的顺序就是选择器里的顺序（宿主约定「由弱到强」），每项必须是
@@ -265,7 +316,10 @@ export function createCroliAdapter({ credentials, catalog, log, onChatDone }) {
 
       try {
         const creds = await credentials.get()
-        const messages = toChatMessages(options)
+        const resolveImage = entry.vision
+          ? makeImageResolver(attachmentsOf, controller.signal, logger)
+          : undefined
+        const messages = await toChatMessages(options, { resolveImage })
         const tools = toChatTools(options.tools)
         // 思考档位：宿主只在用户显式选档时给 reasoningEffort；传不传见 forwardsReasoningEffort。
         // default 档表示「不传」，所以这里直接折成 undefined。

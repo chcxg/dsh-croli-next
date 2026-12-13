@@ -355,13 +355,71 @@ test('adapter: 实现宿主在注册/发请求阶段会同步调用的全部方�
   assert.equal(adapter.providerRetryPolicy('croli-next'), undefined)
   assert.equal(adapter.imageRequestPricing('croli-next', 'm'), undefined)
   assert.deepEqual(adapter.imageRequestTarget('croli-next', 'm', { width: 2, height: 3, bytes: 4 }), {
-    width: 2,
-    height: 3,
-    maxBytes: 4,
+    width: 2048,
+    height: 2048,
+    maxBytes: 4 * 1024 * 1024,
+    imageTargetBytes: 4 * 1024 * 1024,
   })
 
   const prepared = await adapter.prepareCall('croli-next', 'grok-4.5')
   assert.equal(prepared.model.id, 'grok-4.5')
   assert.equal(prepared.model.provider, 'croli-next')
   assert.equal(typeof prepared.stream, 'function')
+})
+
+test('adapter: 声明了 image 能力的模型把附件转成 data URL 发给上游', async () => {
+  const visionCatalog = {
+    async list() {
+      return [
+        { id: 'claude-opus-5.5', name: 'Claude Opus 5.5', description: '', contextWindow: 1000000, maxTokens: 32000, reasoning: true, vision: true },
+        { id: 'gpt-5.6-luna', name: 'Luna', description: '', contextWindow: 1000000, maxTokens: 32000, reasoning: true, vision: false },
+      ]
+    },
+  }
+  const attachments = {
+    async readImageRequest(ref) {
+      assert.equal(ref.attachmentId, 'a1')
+      return { data: Buffer.from([1, 2, 3]), mediaType: 'image/png', width: 1, height: 1 }
+    },
+  }
+  const server = await startSseServer({
+    frames: [{ choices: [{ index: 0, delta: { content: '红色' } }] }, { choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] }],
+  })
+  try {
+    const adapter = createCroliAdapter({
+      credentials: credentialsFor(server.capture.url),
+      catalog: visionCatalog,
+      log: () => {},
+      resolveAttachments: () => attachments,
+    })
+    const imageMessage = [
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: '什么颜色？' },
+          { type: 'image', attachment: { attachmentId: 'a1', mediaType: 'image/png' } },
+        ],
+      },
+    ]
+    for await (const _chunk of adapter.stream({
+      provider: 'croli-next',
+      model: 'claude-opus-5.5',
+      messages: imageMessage,
+      signal: new AbortController().signal,
+    })) {
+      // 只为把请求打出去
+    }
+    assert.deepEqual(server.capture.body.messages[0].content, [
+      { type: 'text', text: '什么颜色？' },
+      { type: 'image_url', image_url: { url: 'data:image/png;base64,AQID' } },
+    ])
+
+    // 纯文本模型：退回占位文本，不发 base64
+    await collect(adapter, { model: 'gpt-5.6-luna', messages: imageMessage })
+    const degraded = server.capture.body.messages[0].content
+    assert.equal(typeof degraded, 'string')
+    assert.match(degraded, /图片已省略/)
+  } finally {
+    await server.close()
+  }
 })

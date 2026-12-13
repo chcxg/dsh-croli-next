@@ -3,8 +3,8 @@ import assert from 'node:assert/strict'
 
 import { toChatMessages, toChatTools } from '../src/dsh/messages.mjs'
 
-test('历史里的 DSML 残片在发送前被清掉', () => {
-  const out = toChatMessages({
+test('历史里的 DSML 残片在发送前被清掉', async () => {
+  const out = await toChatMessages({
     system: '你是助手',
     messages: [
       {
@@ -26,8 +26,8 @@ test('历史里的 DSML 残片在发送前被清掉', () => {
   assert.equal(assistant.tool_calls[0].function.name, 'pwsh')
 })
 
-test('用户消息里的残片也被清掉，空正文保留占位', () => {
-  const out = toChatMessages({
+test('用户消息里的残片也被清掉，空正文保留占位', async () => {
+  const out = await toChatMessages({
     messages: [
       { role: 'user', content: '<｜DSML｜x' },
       { role: 'assistant', content: [{ type: 'text', text: '好的' }] },
@@ -35,6 +35,35 @@ test('用户消息里的残片也被清掉，空正文保留占位', () => {
   })
   assert.equal(out[0].content, ' ')
   assert.equal(out[1].content, '好的')
+})
+
+test('图片块转成 OpenAI 多段 content（data URL），读不到就退占位', async () => {
+  const url = 'data:image/png;base64,AAAA'
+  const withImage = await toChatMessages(
+    {
+      messages: [
+        {
+          role: 'user',
+          content: [
+            { type: 'text', text: '这张图是什么颜色？' },
+            { type: 'image', attachment: { attachmentId: 'a1', mediaType: 'image/png' } },
+          ],
+        },
+      ],
+    },
+    { resolveImage: async (ref) => (ref.attachmentId === 'a1' ? { url } : null) },
+  )
+  assert.deepEqual(withImage[0].content, [
+    { type: 'text', text: '这张图是什么颜色？' },
+    { type: 'image_url', image_url: { url } },
+  ])
+
+  const degraded = await toChatMessages({
+    messages: [
+      { role: 'user', content: [{ type: 'image', attachment: { attachmentId: 'a1' } }] },
+    ],
+  })
+  assert.match(degraded[0].content, /图片已省略/)
 })
 
 test('工具 schema 透传参数，空工具列表返回 undefined', () => {

@@ -33,6 +33,14 @@ export function apply(ctx, config = {}) {
     credentials,
     catalog,
     log: logger,
+    // attachments 是可选服务：没有它图片会退化成占位文本，对话本身不受影响
+    resolveAttachments: () => {
+      try {
+        return ctx.get?.('attachments') ?? null
+      } catch {
+        return null
+      }
+    },
     onChatDone: ({ model }) => {
       // 副链路在后台跑，绝不阻塞对话
       void usage.afterChatCompleted({ model, autoCheckin: config.autoCheckin !== false })
