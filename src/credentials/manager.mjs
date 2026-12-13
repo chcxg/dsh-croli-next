@@ -136,16 +136,6 @@ export function createCredentialManager({
       // 只有「确定性拒绝」才进冷却；网络/5xx 下一次还可以再试
       if (error instanceof CredentialError) {
         failedRefresh = { token: session.refreshToken, error, at: now() }
-        // 登录态已被上游判死：把「另一套登录」——缓存的网关 Key——也一起作废。
-        // 否则对话会继续用旧 csk_ Key 静默成功，用户以为登录还有效，直到 Key 过期才炸。
-        cached = null
-        try {
-          store.update((state) => {
-            delete state.gateway
-          })
-        } catch (storeError) {
-          log('warn', `清除缓存网关 Key 失败：${storeError?.message ?? storeError}`)
-        }
       }
       throw error
     }
@@ -182,12 +172,31 @@ export function createCredentialManager({
 
     inflight = (async () => {
       const keys = await ensureDevice()
-      const session = await ensureSession(force)
-
-      let state = store.load()
+      const state = store.load()
       let gateway = state.gateway
+
+      // Clerk 会话续不动时，只要手里还有网关 Key 就继续用它聊（等价于 0.2.9 的行为）。
+      // 真正的过期信号留给上游：旧 Key 打不动了会回 401，那时才清 Key 并报登录失效。
+      let session = null
+      try {
+        session = await ensureSession(force)
+      } catch (error) {
+        if (error instanceof CredentialError && gateway?.key && !force) {
+          log('warn', `Croli 登录态续期失败，继续使用现有网关 Key：${error.message}`)
+        } else {
+          throw error
+        }
+      }
+
       const needsKey = force || !gateway?.key
       if (needsKey) {
+        if (!session) {
+          throw new CredentialError(
+            'session_expired',
+            '登录态已失效，且没有可继续使用的网关 Key。请重新打开 Croli 官方客户端登录一次，再让插件导入。',
+            { needsUserAction: true },
+          )
+        }
         const relayStartedAt = now()
         try {
           const picked = await exchangeGatewayKey({ accessToken: session.accessToken })
@@ -196,7 +205,6 @@ export function createCredentialManager({
             next.gateway = gateway
             next.device = { deviceId: keys.deviceId, checkedAt: now() }
           })
-          state = store.load()
           log('info', `已换取网关 Key（${picked.models.length} 个模型，${now() - relayStartedAt}ms）`)
         } catch (error) {
           // relay 挂了但本地还有旧 Key：继续用旧 Key，别把网络故障当登录失效

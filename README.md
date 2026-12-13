@@ -84,7 +84,7 @@ cd D:\work\dsh-croli-next
 node --test
 ```
 
-`test/credentials.test.mjs` 覆盖状态文件、auth.json 读写、relay 资源选择；`test/adapter.test.mjs` 用一个本地 SSE 服务器跑完整的 chunk 协议（文本/思考/工具调用/usage/finish 顺序、思考档位透传策略、401 的错误收尾）；`test/messages.test.mjs` 验证历史里的 DSML 残片会被清掉；`test/http.test.mjs` 验证空闲超时按最后一片数据重置；`test/catalog.test.mjs` 管模型目录的过滤、兜底与「登录失效时用目录快照顶上」；`test/client.test.mjs` 用 vm 跑一遍 client.js，验证槽位注册与组件首帧渲染；`test/plugin.test.mjs` 用假 ctx 验证注册、降级与定时补签的启停。目前共 51 条，全绿。
+`test/credentials.test.mjs` 覆盖状态文件、auth.json 读写、relay 资源选择；`test/adapter.test.mjs` 用一个本地 SSE 服务器跑完整的 chunk 协议（文本/思考/工具调用/usage/finish 顺序、思考档位透传策略、401 的错误收尾）；`test/messages.test.mjs` 验证历史里的 DSML 残片会被清掉；`test/http.test.mjs` 验证空闲超时按最后一片数据重置；`test/catalog.test.mjs` 管模型目录的过滤、兜底与「登录失效时用目录快照顶上」；`test/client.test.mjs` 用 vm 跑一遍 client.js，验证槽位注册与组件首帧渲染；`test/plugin.test.mjs` 用假 ctx 验证注册、降级与定时补签的启停。目前共 52 条，全绿。
 
 排障脚本：`node scripts/debug-adapter.mjs`（本地假上游，只打 chunk，不发真实请求）。
 
@@ -126,13 +126,14 @@ test/                     node:test
 
 Croli 的登录态由 Clerk 管理：`refresh_token` 一旦被上游拒绝（客户端退出登录、换设备、会话过期），插件无论怎么续期都救不回来，只能重新登录。
 
-0.2.10 起的行为是「先试续期，失败立刻报错」：
+0.2.13 起的行为是「能用就继续用，真不能用了才报错」：
 
 1. 每个调用先检查本地会话，临近过期就尝试续期一次；
-2. 续期被上游**确定性拒绝**（400/401/403）后，这次失败会记 5 分钟冷却——期间所有请求几毫秒内直接返回 `AUTH` / `session_expired` 错误，不再每次撞一遍网络（以前要等 7~14 秒的网络往返，长对话里会被误以为「卡住了」）；同时**缓存的网关 Key 一并作废**，避免旧 `csk_` Key 继续静默跑通、让「登录失效」看起来像还连着；
-3. 网络故障、5xx 不算「确定性拒绝」，不进冷却，下次照常重试。
+2. 续期被上游**确定性拒绝**（400/401/403）时，如果手里还有之前换到的网关 Key（`csk_`），就继续用它聊，只把这次失败记 5 分钟冷却，避免每个请求都撞一遍网络（以前要等 7~14 秒的网络往返，长对话里会被误以为「卡住了」）；**不再因为 Clerk 续不动就删掉还能用的 Key**（0.2.11 这样干过一次，模型列表随后退化成兜底的一个模型）；
+3. 只有旧 Key 也被上游判失效（401）、清掉之后再续期仍失败，才返回 `AUTH` / `session_expired`，提示「重新打开 Croli 官方客户端登录一次」；
+4. 网络故障、5xx 不算「确定性拒绝」，不进冷却，下次照常重试。
 
-所以第一次失败会看到类似「登录态已失效（refresh_token 被上游拒绝）。请重新打开 Croli 官方客户端登录一次，再让插件导入。」的明确报错，而不是干等。重启 DSH 后生效。
+真失效时会看到类似「登录态已失效（refresh_token 被上游拒绝）。请重新打开 Croli 官方客户端登录一次，再让插件导入。」的明确报错，而不是干等。重启 DSH 后生效。
 
 登录失效时**模型选择器不会塌成一个模型**：成功拉到的目录会落盘到 `state.json` 的 `catalogModels`，凭据失效或断网时 `listModels` 用这份快照顶上（0.2.12 起）；只有从来没成功拉到过目录，才退回唯一兜底模型。重新登录后目录会刷新。
 

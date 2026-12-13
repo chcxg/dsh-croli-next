@@ -21,13 +21,13 @@ const { privateKey } = generateKeyPairSync('ed25519')
 /**
  * 造一个「登录态已过期、续期必被拒」的环境，统计真正打网络的续期次数。
  */
-async function setup() {
+async function setup(options = {}) {
   const dir = await tempDir()
   const file = join(dir, 'state.json')
   const store = createStore({ file })
   let clock = 1_800_000_000_000
   const base = clock
-  store.save({
+  const state = {
     version: 1,
     session: {
       accessToken: sampleJwt({ sub: 'u1', exp: Math.floor((base - 60_000) / 1000) }),
@@ -36,9 +36,12 @@ async function setup() {
       uid: 'u1',
       importedAt: base - 3_600_000,
     },
+  }
+  if (options.withKey !== false) {
     // 模拟「另一套登录」：之前凭 Clerk 换到、仍然缓存的网关 Key
-    gateway: { key: 'csk_cached', baseUrl: 'https://ds.croli.net/v1', models: ['m1'], obtainedAt: base - 3_600_000 },
-  })
+    state.gateway = { key: 'csk_cached', baseUrl: 'https://ds.croli.net/v1', models: ['m1'], obtainedAt: base - 3_600_000 }
+  }
+  store.save(state)
   const calls = { refresh: 0 }
   const manager = createCredentialManager({
     store,
@@ -62,24 +65,36 @@ async function setup() {
   }
 }
 
-test('续期被上游拒绝：第一轮立即报错，第二轮直接快速失败不再撞网络', async () => {
+test('续期被上游拒绝但手里还有网关 Key：继续用它聊，且不删 Key', async () => {
   const { manager, store, calls, advance } = await setup()
 
-  await assert.rejects(() => manager.get(), /登录态已失效/)
-  assert.equal(calls.refresh, 1, '第一次应该真的尝试续期')
-  assert.equal(store.load().gateway, undefined, '登录已失效时缓存的网关 Key 也要作废，不能继续静默连通')
+  const first = await manager.get()
+  assert.equal(first.key, 'csk_cached', '续期被拒不代表 Key 不能用，继续用它')
+  assert.equal(calls.refresh, 1, '第一次确实尝试过续期')
+  assert.equal(store.load().gateway?.key, 'csk_cached', '不能因为 Clerk 续不动就把能用的 Key 抹掉')
 
   advance(1000)
-  await assert.rejects(() => manager.get(), /登录态已失效/)
-  assert.equal(calls.refresh, 1, '冷却期内不能再次续期（这就是「失效要立刻提示」的关键）')
-
-  advance(5 * 60 * 1000 + 1)
-  await assert.rejects(() => manager.get(), /登录态已失效/)
-  assert.equal(calls.refresh, 2, '冷却期过后允许再试一次')
+  const again = await manager.get()
+  assert.equal(again.key, 'csk_cached')
+  assert.equal(calls.refresh, 1, '已有可用 Key 时不必再撞 Clerk')
 })
 
-test('失败信息带 needsUserAction：宿主据此提示「重新登录」而不是静默重试', async () => {
+test('旧 Key 也被上游判失效后：清 Key 再续期，续不动才报「需要重新登录」', async () => {
   const { manager, calls } = await setup()
+  await manager.get()
+  manager.invalidateGatewayKey() // 模拟上游 401
+  const error = await manager.get().then(
+    () => null,
+    (caught) => caught,
+  )
+  assert.ok(error instanceof CredentialError)
+  assert.equal(error.code, 'session_expired')
+  assert.equal(error.needsUserAction, true)
+  assert.equal(calls.refresh, 1, '冷却期内直接抛，不再撞 Clerk')
+})
+
+test('连网关 Key 都没有时，第一次续期失败就抛「需要重新登录」', async () => {
+  const { manager, calls } = await setup({ withKey: false })
   const error = await manager.get().then(
     () => null,
     (caught) => caught,
