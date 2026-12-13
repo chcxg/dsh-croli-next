@@ -4,7 +4,7 @@
 
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { normalizeEntry, fallbackEntry } from '../src/dsh/catalog.mjs'
+import { normalizeEntry, fallbackEntry, createCatalog } from '../src/dsh/catalog.mjs'
 
 test('catalog: 画图/语音模型不进对话目录', () => {
   assert.equal(normalizeEntry({ id: 'bytedance-seed/seedream-5-5' }), null)
@@ -51,4 +51,56 @@ test('catalog: 兜底条目总能拿到', () => {
   assert.ok(entry.id)
   assert.ok(entry.contextWindow > 0)
   assert.ok(entry.maxTokens > 0)
+})
+
+/** 极简内存状态文件，够 catalog 的 load/update 用。 */
+function fakeStore(initial = {}) {
+  let state = { ...initial }
+  return {
+    load: () => state,
+    update: (mutator) => {
+      mutator(state)
+      return state
+    },
+    peek: () => state,
+  }
+}
+
+const device = { key: 'csk_test', deviceId: 'dev', privateKey: null }
+
+test('catalog: 成功拉到的目录会落盘，凭据失效时模型列表不塌成一个', async () => {
+  const store = fakeStore()
+  const upstream = new Map([
+    ['gpt-5.6-luna', { id: 'gpt-5.6-luna' }],
+    ['claude-opus-5.5', { id: 'claude-opus-5.5' }],
+    ['bytedance-seed/seedream-5-5', { id: 'bytedance-seed/seedream-5-5' }],
+  ])
+
+  const first = createCatalog({
+    credentials: { get: async () => device },
+    store,
+    fetch: async () => upstream,
+  })
+  const listed = await first.list()
+  assert.deepEqual(listed.map((entry) => entry.id), ['gpt-5.6-luna', 'claude-opus-5.5'])
+  assert.equal(store.peek().catalogModels.length, 2, '目录快照应写进状态文件')
+
+  // 换一个实例模拟 DSH 重启后凭据已失效：list() 抛错，但 bestEffort 用落盘快照
+  const second = createCatalog({
+    credentials: { get: async () => { throw new Error('登录态已失效') } },
+    store,
+    fetch: async () => { throw new Error('不该被调用') },
+  })
+  const best = await second.bestEffort()
+  assert.deepEqual(best.map((entry) => entry.id), ['gpt-5.6-luna', 'claude-opus-5.5'])
+})
+
+test('catalog: 没有落盘快照时才用唯一兜底条目', async () => {
+  const catalog = createCatalog({
+    credentials: { get: async () => { throw new Error('登录态已失效') } },
+    store: fakeStore(),
+    fetch: async () => { throw new Error('不该被调用') },
+  })
+  const best = await catalog.bestEffort()
+  assert.deepEqual(best.map((entry) => entry.id), [fallbackEntry().id])
 })

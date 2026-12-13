@@ -84,7 +84,7 @@ cd D:\work\dsh-croli-next
 node --test
 ```
 
-`test/credentials.test.mjs` 覆盖状态文件、auth.json 读写、relay 资源选择；`test/adapter.test.mjs` 用一个本地 SSE 服务器跑完整的 chunk 协议（文本/思考/工具调用/usage/finish 顺序、思考档位透传策略、401 的错误收尾）；`test/messages.test.mjs` 验证历史里的 DSML 残片会被清掉；`test/http.test.mjs` 验证空闲超时按最后一片数据重置；`test/catalog.test.mjs` 管模型目录的过滤与兜底；`test/client.test.mjs` 用 vm 跑一遍 client.js，验证槽位注册与组件首帧渲染；`test/plugin.test.mjs` 用假 ctx 验证注册、降级与定时补签的启停。目前共 43 条，全绿。
+`test/credentials.test.mjs` 覆盖状态文件、auth.json 读写、relay 资源选择；`test/adapter.test.mjs` 用一个本地 SSE 服务器跑完整的 chunk 协议（文本/思考/工具调用/usage/finish 顺序、思考档位透传策略、401 的错误收尾）；`test/messages.test.mjs` 验证历史里的 DSML 残片会被清掉；`test/http.test.mjs` 验证空闲超时按最后一片数据重置；`test/catalog.test.mjs` 管模型目录的过滤、兜底与「登录失效时用目录快照顶上」；`test/client.test.mjs` 用 vm 跑一遍 client.js，验证槽位注册与组件首帧渲染；`test/plugin.test.mjs` 用假 ctx 验证注册、降级与定时补签的启停。目前共 51 条，全绿。
 
 排障脚本：`node scripts/debug-adapter.mjs`（本地假上游，只打 chunk，不发真实请求）。
 
@@ -133,6 +133,8 @@ Croli 的登录态由 Clerk 管理：`refresh_token` 一旦被上游拒绝（客
 3. 网络故障、5xx 不算「确定性拒绝」，不进冷却，下次照常重试。
 
 所以第一次失败会看到类似「登录态已失效（refresh_token 被上游拒绝）。请重新打开 Croli 官方客户端登录一次，再让插件导入。」的明确报错，而不是干等。重启 DSH 后生效。
+
+登录失效时**模型选择器不会塌成一个模型**：成功拉到的目录会落盘到 `state.json` 的 `catalogModels`，凭据失效或断网时 `listModels` 用这份快照顶上（0.2.12 起）；只有从来没成功拉到过目录，才退回唯一兜底模型。重新登录后目录会刷新。
 
 ## 许可
 

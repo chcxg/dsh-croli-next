@@ -175,8 +175,10 @@ export function createCroliAdapter({ credentials, catalog, log, onChatDone }) {
       try {
         entries = await catalog.list()
       } catch (error) {
-        logger('warn', `列模型失败，退回兜底条目：${error?.message ?? error}`)
-        entries = [fallbackEntry()]
+        // 凭据失效 / 断网时不要塌成一个模型：优先用上次成功落盘的目录
+        const remembered = typeof catalog.snapshot === 'function' ? catalog.snapshot() : null
+        entries = remembered ?? [fallbackEntry()]
+        logger('warn', `列模型失败，改用上次缓存的目录（${entries.length} 个）：${error?.message ?? error}`)
       }
       return entries.map((entry) => ({
         provider,

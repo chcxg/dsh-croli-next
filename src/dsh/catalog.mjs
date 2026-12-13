@@ -116,19 +116,62 @@ export function fallbackEntry() {
 /**
  * @param {object} options
  * @param {{get: () => Promise<{key: string, deviceId: string, privateKey: import('node:crypto').KeyObject}>}} options.credentials
+ * @param {{load?: () => any, update?: (mutator: (state: any) => void) => any}} [options.store] 用来记住上次成功拉到的目录
  * @param {number} [options.ttlMs]
  * @param {() => number} [options.now]
+ * @param {typeof fetchModels} [options.fetch] 测试时可替换
  */
-export function createCatalog({ credentials, ttlMs = 5 * 60 * 1000, now = Date.now } = {}) {
+export function createCatalog({
+  credentials,
+  store,
+  ttlMs = 5 * 60 * 1000,
+  now = Date.now,
+  fetch = fetchModels,
+} = {}) {
   /** @type {CatalogEntry[] | null} */
   let cached = null
   let expiresAt = 0
   /** @type {Promise<CatalogEntry[]> | null} */
   let inflight = null
 
+  /** 上次成功加载的目录（落盘），凭据失效时靠它保住模型选择器，而不是塌成一个兜底模型。 */
+  function snapshot() {
+    try {
+      const saved = store?.load?.()?.catalogModels
+      if (!Array.isArray(saved) || saved.length === 0) return null
+      /** @type {CatalogEntry[]} */
+      const entries = []
+      for (const item of saved) {
+        const entry = normalizeEntry(item)
+        if (entry) entries.push(entry)
+      }
+      return entries.length ? entries : null
+    } catch {
+      return null
+    }
+  }
+
+  /** @param {CatalogEntry[]} entries */
+  function remember(entries) {
+    try {
+      store?.update?.((state) => {
+        state.catalogModels = entries.map((entry) => ({
+          id: entry.id,
+          name: entry.name,
+          description: entry.description,
+          context_length: entry.contextWindow,
+          max_tokens: entry.maxTokens,
+          supports_reasoning: entry.reasoning,
+        }))
+      })
+    } catch {
+      // 状态文件写不进去不影响这次目录使用
+    }
+  }
+
   async function load() {
     const creds = await credentials.get()
-    const byId = await fetchModels({
+    const byId = await fetch({
       key: creds.key,
       deviceId: creds.deviceId,
       privateKey: creds.privateKey,
@@ -139,11 +182,13 @@ export function createCatalog({ credentials, ttlMs = 5 * 60 * 1000, now = Date.n
       const entry = normalizeEntry(item)
       if (entry) entries.push(entry)
     }
+    if (entries.length > 0) remember(entries)
     return entries
   }
 
   return {
     fallback: fallbackEntry,
+    snapshot,
 
     /**
      * @param {{force?: boolean}} [options]
@@ -158,13 +203,16 @@ export function createCatalog({ credentials, ttlMs = 5 * 60 * 1000, now = Date.n
       return cached
     },
 
-    /** 已完成过一次加载就用缓存，否则用兜底条目；永远不抛。 */
+    /**
+     * 已完成过一次加载就用缓存；否则用上次落盘的目录；再不行才用兜底条目。永远不抛。
+     * @returns {Promise<CatalogEntry[]>}
+     */
     async bestEffort() {
       if (cached) return cached
       try {
         return await this.list()
       } catch {
-        return [fallbackEntry()]
+        return snapshot() ?? [fallbackEntry()]
       }
     },
 

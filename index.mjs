@@ -27,7 +27,7 @@ export function apply(ctx, config = {}) {
 
   const store = createStore({ file: config.stateFile || defaultStateFile() })
   const credentials = createCredentialManager({ store, log: logger })
-  const catalog = createCatalog({ credentials, log: logger })
+  const catalog = createCatalog({ credentials, store })
   const usage = createUsageService({ credentials, store, log: logger })
   const adapter = createCroliAdapter({
     credentials,
