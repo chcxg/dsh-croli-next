@@ -12,7 +12,7 @@
 
 插件不要求你在 DSH 里填账号：
 
-- **登录态**：读官方客户端的 `%APPDATA%\croli\auth.json`（`access_token` / `refresh_token` / `expires_at`），也可以调用 `croli_login` 直接传 `refresh_token`。临期会自己续（Clerk `oauth/token`，先落盘再换 Key）。
+- **登录态**：读官方客户端的 `%APPDATA%\croli\auth.json`（`access_token` / `refresh_token` / `expires_at`），也可以调用 `croli_login` 直接传 `refresh_token`。临期会自己续（Clerk `oauth/token`，先落盘再换 Key）；官方客户端自己续过期时，插件会自动采用 `auth.json` 里更新的那份（0.3.1）。
 - **设备私钥**：读 Windows 凭据管理器 `secret:free-device-key.croli`（只读，不落盘）。没有它就只能对话失败，工具会明确提示「先打开一次 Croli 客户端」。
 - **网关 Key**：用 Clerk JWT 打 relay 换 `csk_`，缓存在 `~/.dsh/croli-next/state.json`；401 时自动重换一次。
 
@@ -85,7 +85,7 @@ cd D:\work\dsh-croli-next
 node --test
 ```
 
-`test/credentials.test.mjs` 覆盖状态文件、auth.json 读写、relay 资源选择；`test/adapter.test.mjs` 用一个本地 SSE 服务器跑完整的 chunk 协议（文本/思考/工具调用/usage/finish 顺序、思考档位透传策略、401 的错误收尾、图片转 data URL 与纯文本模型的降级）；`test/messages.test.mjs` 验证历史里的 DSML 残片会被清掉、图片块转多段 content；`test/http.test.mjs` 验证空闲超时按最后一片数据重置；`test/catalog.test.mjs` 管模型目录的过滤、兜底与「登录失效时用目录快照顶上」；`test/client.test.mjs` 用 vm 跑一遍 client.js，验证槽位注册与组件首帧渲染；`test/plugin.test.mjs` 用假 ctx 验证注册、降级与定时补签的启停。目前共 54 条，全绿。
+`test/credentials.test.mjs` 覆盖状态文件、auth.json 读写、relay 资源选择，以及「官方客户端续期后自动采用新 token」「401 后强制续期一次」；`test/adapter.test.mjs` 用一个本地 SSE 服务器跑完整的 chunk 协议（文本/思考/工具调用/usage/finish 顺序、思考档位透传策略、401 的错误收尾、图片转 data URL 与纯文本模型的降级）；`test/messages.test.mjs` 验证历史里的 DSML 残片会被清掉、图片块转多段 content；`test/http.test.mjs` 验证空闲超时按最后一片数据重置；`test/catalog.test.mjs` 管模型目录的过滤、兜底与「登录失效时用目录快照顶上」；`test/client.test.mjs` 用 vm 跑一遍 client.js，验证槽位注册与组件首帧渲染；`test/plugin.test.mjs` 用假 ctx 验证注册、降级与定时补签的启停。目前共 56 条，全绿。
 
 排障脚本：`node scripts/debug-adapter.mjs`（本地假上游，只打 chunk，不发真实请求）。
 
@@ -126,6 +126,10 @@ test/                     node:test
 ## 排障：提示「登录已失效」
 
 Croli 的登录态由 Clerk 管理：`refresh_token` 一旦被上游拒绝（客户端退出登录、换设备、会话过期），插件无论怎么续期都救不回来，只能重新登录。
+
+先看一种不用重新登录的情况（0.3.1 起自动处理）：你在 Croli 官方客户端里续过期或重新登录后，官方 `auth.json` 换了一份更新的 token，而插件状态文件里还留着上一份；旧的 access token 会被额度接口拒 401（面板显示「Croli 登录态被拒（401）」「积分任务未开启」，但聊天可能还能用）。现在插件每次取会话前都会和官方 `auth.json` 比对，官方那份更新就直接采用（不触网、不动 `refresh_token`）；额度接口收到 401 时也会先采用官方新 token 重试一次，官方文件里没有更新的才强制续期一次。以前需要你在面板里点「导入登录态」或重启，0.3.1 起刷新一次面板就好。
+
+如果采用官方新 token 后仍然是 401，说明官方客户端也已退出登录，按下面流程重新登录即可。
 
 0.2.13 起的行为是「能用就继续用，真不能用了才报错」：
 

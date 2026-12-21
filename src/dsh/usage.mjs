@@ -6,7 +6,7 @@
 
 import { createHash } from 'node:crypto'
 import { fetchBalance, fetchOpsHome, findTask, isTaskDone, rewardOf, checkin, reportEvent, claimTask, fetchInvite } from '../credits/ops.mjs'
-import { CroliError } from '../core/errors.mjs'
+import { CredentialError, CroliError } from '../core/errors.mjs'
 
 /** 北京时间自然日（签到按本地日，与上游 periodKey 一致）。 */
 export function localPeriodKey(now = Date.now()) {
@@ -38,7 +38,17 @@ export function createUsageService({ credentials, store, log = () => {}, now = D
 
   async function withJwt(fn) {
     const jwt = await credentials.sessionToken()
-    return fn(jwt)
+    try {
+      return await fn(jwt)
+    } catch (error) {
+      // 登录态被拒（401）：可能官方客户端刚续过期而我们还拿着旧 token，先采用新的再试一次；
+      // 官方文件里也没有更新的，就强制续期一次。其他错误（网络/5xx）照常抛给调用方。
+      if (error instanceof CredentialError && typeof credentials.renewSessionAfterUnauthorized === 'function') {
+        const fresh = await credentials.renewSessionAfterUnauthorized()
+        if (fresh) return fn(fresh)
+      }
+      throw error
+    }
   }
 
   async function loadBalance(force) {

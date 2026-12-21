@@ -87,6 +87,33 @@ export function createCredentialManager({
   }
 
   /**
+   * 官方客户端可能在我们两次调用之间自己续过期：它手里的 token 比我们新时直接采用，
+   * 不触网、不动 refresh_token（否则我们手里的旧 refresh_token 早已被轮换掉）。
+   * 只在官方 token 明确更新（过期时间更晚）时采用，避免把我们刚刷新好的写回被旧文件盖回去。
+   */
+  function adoptNewerOfficial() {
+    const session = store.load().session ?? null
+    const document = readOfficialAuth()
+    if (!document?.accessToken) return session
+    if (session?.accessToken === document.accessToken) return session
+    const officialExp = document.expiresAt || expiresAtOf({ access_token: document.accessToken })
+    const currentExp = session?.expiresAt > 0 ? session.expiresAt : expiresAtOf({ access_token: session?.accessToken })
+    if (session?.accessToken && officialExp <= currentExp) return session
+    const next = {
+      accessToken: document.accessToken,
+      refreshToken: document.refreshToken || session?.refreshToken || '',
+      expiresAt: officialExp,
+      uid: jwtSubject(document.accessToken) || session?.uid || '',
+      importedAt: session?.importedAt ?? now(),
+    }
+    store.update((state) => {
+      state.session = next
+    })
+    log('info', '检测到官方客户端登录态已更新，采用最新凭据')
+    return next
+  }
+
+  /**
    * 确保有一个能用的 Clerk 会话（必要时续期，并先写回 auth.json）。
    * @param {boolean} force
    */
@@ -94,6 +121,8 @@ export function createCredentialManager({
     let session = store.load().session
     if (!session?.accessToken && !session?.refreshToken) {
       session = importFromOfficial() ?? session
+    } else {
+      session = adoptNewerOfficial() ?? session
     }
     if (!session?.accessToken && !session?.refreshToken) {
       throw new CredentialError(
@@ -251,6 +280,19 @@ export function createCredentialManager({
   }
 
   /**
+   * 额度接口 401 之后调用：先看官方客户端是否已续期（免费、不动 refresh_token），
+   * 没有更新的就强制续期一次；新 token 与刚才的不同则返回，否则抛错。
+   */
+  async function renewSessionAfterUnauthorized() {
+    const before = store.load().session?.accessToken ?? ''
+    const adopted = adoptNewerOfficial()
+    if (adopted?.accessToken && adopted.accessToken !== before) return adopted.accessToken
+    const session = await ensureSession(true)
+    if (session.accessToken && session.accessToken !== before) return session.accessToken
+    return session.accessToken
+  }
+
+  /**
    * 导入登录态：默认读官方 auth.json，也可直接给 refresh_token/access_token。
    * @param {{refreshToken?: string, accessToken?: string}} [options]
    */
@@ -338,6 +380,7 @@ export function createCredentialManager({
     importFromOfficial,
     invalidateGatewayKey,
     refreshAfterUnauthorized,
+    renewSessionAfterUnauthorized,
     /** 额度/任务接口用的 Clerk JWT。 */
     async sessionToken() {
       const session = await ensureSession(false)

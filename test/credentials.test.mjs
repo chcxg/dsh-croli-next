@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { createStore } from '../src/credentials/store.mjs'
+import { createCredentialManager } from '../src/credentials/manager.mjs'
 import { readOfficialAuth, isJwt, expiresAtOf, writeOfficialAuth } from '../src/credentials/clerk.mjs'
 import { normalizeResources, pickGatewayResource } from '../src/credentials/gateway.mjs'
 
@@ -121,4 +122,68 @@ test('gateway: 只认 ds.croli.net 且有 key + models 的资源，models 多的
   assert.equal(best.key, 'sk-a')
   assert.equal(pickGatewayResource([]), null)
   assert.equal(pickGatewayResource(resources.filter((r) => !r.models.length)), null)
+})
+
+test('manager: 官方客户端续期后自动采用更新的 token（不触网、不刷新）', async () => {
+  const dir = await tempDir()
+  const stateFile = join(dir, 'state.json')
+  const authFile = join(dir, 'auth.json')
+  const oldToken = sampleJwt({ sub: 'u1', exp: 1800000000 })
+  const newToken = sampleJwt({ sub: 'u1', exp: 1800003600 })
+  const store = createStore({ file: stateFile })
+  store.save({
+    version: 1,
+    session: { accessToken: oldToken, refreshToken: 'r-old', expiresAt: 1800000000 * 1000, uid: 'u1' },
+  })
+  await writeFile(authFile, JSON.stringify({ access_token: newToken, refresh_token: 'r-new', expires_at: 1800003600 }), 'utf8')
+  const prev = process.env.CROLI_AUTH_FILE
+  process.env.CROLI_AUTH_FILE = authFile
+  try {
+    let refreshCalls = 0
+    const manager = createCredentialManager({
+      store,
+      refresh: async () => {
+        refreshCalls++
+        throw new Error('不该走到刷新')
+      },
+    })
+    assert.equal(await manager.sessionToken(), newToken)
+    assert.equal(refreshCalls, 0)
+    assert.equal(store.load().session.refreshToken, 'r-new')
+  } finally {
+    if (prev === undefined) delete process.env.CROLI_AUTH_FILE
+    else process.env.CROLI_AUTH_FILE = prev
+  }
+})
+
+test('manager: 401 后官方文件没有更新时强制续期一次拿新 token', async () => {
+  const dir = await tempDir()
+  const stateFile = join(dir, 'state.json')
+  const authFile = join(dir, 'auth.json')
+  const oldToken = sampleJwt({ sub: 'u1', exp: 1800003600 })
+  const newToken = sampleJwt({ sub: 'u1', exp: 1800007200 })
+  const store = createStore({ file: stateFile })
+  store.save({
+    version: 1,
+    session: { accessToken: oldToken, refreshToken: 'r-old', expiresAt: 1800003600 * 1000, uid: 'u1' },
+  })
+  await writeFile(authFile, JSON.stringify({ access_token: oldToken, refresh_token: 'r-old', expires_at: 1800003600 }), 'utf8')
+  const prev = process.env.CROLI_AUTH_FILE
+  process.env.CROLI_AUTH_FILE = authFile
+  try {
+    let refreshCalls = 0
+    const manager = createCredentialManager({
+      store,
+      refresh: async () => {
+        refreshCalls++
+        return { accessToken: newToken, refreshToken: 'r-2', expiresAt: 1800007200 * 1000 }
+      },
+    })
+    assert.equal(await manager.renewSessionAfterUnauthorized(), newToken)
+    assert.equal(refreshCalls, 1)
+    assert.equal(store.load().session.refreshToken, 'r-2')
+  } finally {
+    if (prev === undefined) delete process.env.CROLI_AUTH_FILE
+    else process.env.CROLI_AUTH_FILE = prev
+  }
 })
